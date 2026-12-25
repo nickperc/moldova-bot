@@ -41,14 +41,6 @@ NEWS_SOURCES = {
             ("Hacker News",  "https://hnrss.org/frontpage"),
         ],
     },
-    "uae": {
-        "label":   "🇦🇪 Новости ОАЭ",
-        "sources": [
-            ("Gulf News",       "https://gulfnews.com/rss"),
-            ("The National",    "https://www.thenationalnews.com/rss"),
-            ("Khaleej Times",   "https://www.khaleejtimes.com/rss"),
-        ],
-    },
 }
 
 NEWS_HELP = (
@@ -57,8 +49,7 @@ NEWS_HELP = (
     "  /news md      — 🇲🇩 Молдова\n"
     "  /news world   — 🌍 Мировые\n"
     "  /news crypto  — 💎 Крипто\n"
-    "  /news tech    — 💻 Технологии\n"
-    "  /news uae     — 🇦🇪 ОАЭ\n\n"
+    "  /news tech    — 💻 Технологии\n\n"
     "<i>По умолчанию: /news world</i>"
 )
 

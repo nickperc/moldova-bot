@@ -8,12 +8,12 @@ moldova_bot/
 ├── moldovabot/        ← Пакет бота
 │   ├── app.py         ← Сборка Application и регистрация хендлеров
 │   ├── config.py      ← Переменные окружения
-│   ├── data.py        ← Факты, анекдоты, викторина
+│   ├── data.py        ← Факты о Молдове
 │   ├── timeutil.py    ← Часовой пояс Кишинёва
 │   ├── middleware.py  ← Логирование использования
 │   └── handlers/      ← Команды, сгруппированные по фиче
-│       (basic, weather, currency, fuel, crypto, news, joke,
-│        flights, cinema, ask, beer, digest, holiday, social)
+│       (basic, weather, currency, fuel, crypto, news,
+│        cinema, ask, digest, holiday, social)
 ├── requirements.txt   ← Зависимости Python
 ├── .env.example       ← Шаблон переменных окружения
 ├── Procfile           ← Для деплоя на Railway/Render
@@ -38,15 +38,8 @@ moldova_bot/
 ```
 start - Запустить бота
 help - Список команд
-fact - Факт о Молдове
-quiz - Викторина о Молдове
 weather - Погода в Кишинёве
 mdl - Курс молдавского лея
-anekdot - Молдавский анекдот
-roll - Бросить кубик 🎲
-flip - Орёл или решка 🪙
-8ball - Магический шар 🔮
-choice - Выбрать случайный вариант
 time - Время в Кишинёве
 id - ID чата
 ```
@@ -236,15 +229,8 @@ sudo systemctl status moldovabot
 |---------|----------|
 | `/start` | Приветствие |
 | `/help` | Список всех команд |
-| `/fact` | Случайный факт о Молдове |
-| `/quiz` | Викторина (Telegram Quiz Poll) |
 | `/weather` | Погода в Кишинёве (реальная) |
 | `/mdl` | Курс лея к USD, EUR, RUB, RON, UAH |
-| `/anekdot` | Молдавский анекдот |
-| `/roll` | Кубик 1-6 🎲 |
-| `/flip` | Орёл или решка 🪙 |
-| `/8ball вопрос` | Магический шар 🔮 |
-| `/choice а\|б\|в` | Случайный выбор из вариантов |
 | `/time` | Время в Кишинёве |
 | `/id` | ID чата и пользователя |
 
