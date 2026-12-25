@@ -14,15 +14,12 @@ from .config import BOT_TOKEN, MORNING_CHAT_ID
 from .handlers import (
     ask,
     basic,
-    beer,
     cinema,
     crypto,
     currency,
     digest,
-    flights,
     fuel,
     holiday,
-    joke,
     news,
     social,
     weather,
@@ -51,26 +48,15 @@ def main() -> None:
     # Команды
     app.add_handler(CommandHandler("start", basic.start))
     app.add_handler(CommandHandler("help", basic.help_command))
-    app.add_handler(CommandHandler("fact", basic.fact))
-    app.add_handler(CommandHandler("anekdot", basic.anekdot))
-    app.add_handler(CommandHandler("roll", basic.roll))
-    app.add_handler(CommandHandler("flip", basic.flip))
-    app.add_handler(CommandHandler("8ball", basic.magic_8ball))
-    app.add_handler(CommandHandler("choice", basic.choice_cmd))
     app.add_handler(CommandHandler("time", basic.time_cmd))
     app.add_handler(CommandHandler("id", basic.chat_id))
     app.add_handler(CommandHandler("weather", weather.weather))
     app.add_handler(CommandHandler("mdl", currency.mdl_rate))
     app.add_handler(CommandHandler("fuel", fuel.fuel_prices))
-    app.add_handler(CommandHandler("quiz", basic.quiz))
     app.add_handler(CommandHandler("crypto", crypto.crypto))
     app.add_handler(CommandHandler("altSeason", crypto.alt_season))
     app.add_handler(CommandHandler("news",      news.news))
-    app.add_handler(CommandHandler("joke",      joke.joke))
     app.add_handler(CommandHandler("ask",       ask.ask))
-    app.add_handler(CommandHandler("beer",      beer.beer))
-    app.add_handler(CommandHandler("flights",   flights.flights))
-    app.add_handler(CommandHandler("kiv",       flights.kiv))
     app.add_handler(CommandHandler("cinema",    cinema.cinema))
     app.add_handler(CallbackQueryHandler(cinema.cinema_callback, pattern=r"^cinema:"))
     app.add_handler(CommandHandler("digest",    digest.digest_cmd))
