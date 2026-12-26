@@ -11,9 +11,11 @@ moldova_bot/
 │   ├── data.py        ← Факты о Молдове
 │   ├── timeutil.py    ← Часовой пояс Кишинёва
 │   ├── middleware.py  ← Логирование использования
+│   ├── storage.py     ← База SQLite
 │   └── handlers/      ← Команды, сгруппированные по фиче
 │       (basic, weather, currency, fuel, crypto, news,
-│        cinema, ask, digest, holiday, social)
+│        cinema, ask, digest, holiday, magarych, social)
+├── tests/             ← Тесты: python -m unittest
 ├── requirements.txt   ← Зависимости Python
 ├── .env.example       ← Шаблон переменных окружения
 ├── Procfile           ← Для деплоя на Railway/Render
@@ -41,6 +43,7 @@ help - Список команд
 weather - Погода в Кишинёве
 mdl - Курс молдавского лея
 time - Время в Кишинёве
+magarych - Кто за что должен проставиться 🍾
 id - ID чата
 ```
 
@@ -119,6 +122,10 @@ python bot.py
    BOT_TOKEN = 1234567890:AAFxxx...
    ```
 6. Деплой запустится автоматически! ✅
+7. **Подключи Volume, иначе магарычи сотрутся при следующем деплое:**
+   правый клик по пустому месту на схеме проекта → создай Volume → выбери сервис бота →
+   укажи Mount path: `/data`.
+   Путь к базе бот определит сам.
 
 ```bash
 # Если нет GitHub, установи Railway CLI:
@@ -233,6 +240,10 @@ sudo systemctl status moldovabot
 | `/mdl` | Курс лея к USD, EUR, RUB, RON, UAH |
 | `/time` | Время в Кишинёве |
 | `/id` | ID чата и пользователя |
+| `/magarych` | Кто сколько должен, с кнопками для закрытия |
+| `/magarych @vasya телевизор` | Записать должника (или ответом на его сообщение: `/magarych телевизор`) |
+| `/magarych top` | Рейтинг и история |
+| `/magarych del 3` | Удалить ошибочную запись (автор или админ) |
 
 ### Автоматические реакции (без команды)
 Бот автоматически реагирует в группе, когда кто-то пишет:

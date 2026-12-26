@@ -10,7 +10,8 @@ from telegram.ext import (
     filters,
 )
 
-from .config import BOT_TOKEN, MORNING_CHAT_ID
+from . import storage
+from .config import BOT_TOKEN, DB_IS_EPHEMERAL, DB_PATH, MORNING_CHAT_ID
 from .handlers import (
     ask,
     basic,
@@ -20,6 +21,7 @@ from .handlers import (
     digest,
     fuel,
     holiday,
+    magarych,
     news,
     social,
     weather,
@@ -36,6 +38,11 @@ def main() -> None:
     if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         print("❌ Установи токен! Задай переменную окружения BOT_TOKEN или вставь его в код.")
         return
+
+    storage.init_db()
+    logger.info(f"💾 База данных: {DB_PATH}")
+    if DB_IS_EPHEMERAL:
+        logger.warning("⚠️ Volume не подключён: магарычи сотрутся при следующем деплое! См. README.")
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -61,6 +68,10 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cinema.cinema_callback, pattern=r"^cinema:"))
     app.add_handler(CommandHandler("digest",    digest.digest_cmd))
     app.add_handler(CommandHandler("holiday",   holiday.holiday))
+
+    app.add_handler(CommandHandler("magarych", magarych.magarych, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CallbackQueryHandler(magarych.magarych_callback, pattern=r"^magarych:\d+$"))
+    app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, magarych.migrate))
 
     # ── Утренний дайджест (ежедневно в 08:00 по Кишинёву) ────────────────────
     if MORNING_CHAT_ID:
