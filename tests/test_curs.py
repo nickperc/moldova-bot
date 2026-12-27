@@ -47,10 +47,26 @@ class CalcTest(unittest.TestCase):
         self.assertEqual((offer.title, offer.expired, offer.others), ("B CSV", False, 1))
 
     def test_previous_day_unknown_office_and_broken_values_are_skipped(self):
-        rates = {"a": prov(18.3, 18.84), "b": prov(18.9, 18.1, date="2026-12-26"),
+        rates = {"a": prov(18.3, 18.84), "b": prov(18.9, 18.1, expired=True, date="2026-12-26"),
                  "nobody": prov(18.9, 18.8), "bank": prov("", 0), "old": {"date": DAY}}
         for side in ("buy", "sell"):
             self.assertEqual([o.title for o in c.best_offers(rates, OFFICES, "USD", side)], ["A CSV"])
+
+    def test_after_midnight_only_official_rate_has_new_date(self):
+        rates = {"bnm": prov(18.78, 18.78, date="2026-12-28"), "a": prov(18.3, 18.84)}
+        self.assertEqual([o.title for o in c.best_offers(rates, OFFICES, "USD", "buy")], ["A CSV"])
+        for text in (c.build_message(rates, OFFICES, None, ["USD"]), c.build_summary(rates, OFFICES)):
+            self.assertIn("27.12.2026", text)
+            self.assertIn("пунктов: 1", text)
+
+    def test_morning_mix_keeps_valid_rates_of_previous_day(self):
+        rates = {"a": prov(18.3, 18.84, date="2026-12-28"), "b": prov(18.5, 18.9),
+                 "old": prov(18.7, 18.8, expired=True)}
+        self.assertEqual([o.title for o in c.best_offers(rates, OFFICES, "USD", "buy")], ["B CSV", "A CSV"])
+
+    def test_no_warning_when_many_offices(self):
+        rates = {f"x{i}": prov(18.3, 18.84) for i in range(10)}
+        self.assertEqual(c._few_note(rates, {k: office(k) for k in rates}), [])
 
     def test_suspicious_sell_rate_is_dropped(self):
         rates = {"bnm": prov(20.08, 20.08), "a": prov(19.6, 20.12), "b": prov(19.6, 20.12),
@@ -80,6 +96,20 @@ class CalcTest(unittest.TestCase):
         self.assertIn("⏳ <b>1 870</b> — Old CSV", text)   # истёкший курс без медали
         self.assertNotIn("Balti", text)
 
+    def test_summary(self):
+        rates = {**RATES, "b": {"date": DAY, "expired": True, "rates": {
+            "USD": {"buy": "18.30", "sell": "18.84"}, "RUB": {"buy": "0.1880", "sell": "0.2200"}}}}
+        text = c.build_summary(rates, OFFICES)
+        table = text.split("<pre>")[1].split("</pre>")[0].split("\n")
+        rows = {line.split()[0]: line.split()[1:] for line in table[1:]}
+        self.assertEqual(list(rows), list(c.CURRENCIES))
+        # Действующий 18,60 важнее истёкшего 18,70
+        self.assertEqual(rows["USD"], ["18,60", "18,84", "18,80"])
+        self.assertEqual(rows["RUB"], ["0,188*", "0,22*", "—"])
+        self.assertEqual(rows["EUR"], ["—", "—", "—"])
+        self.assertEqual(len({len(line) for line in table}), 1)     # колонки ровные
+        self.assertIn("истёк", text)
+
     def test_parse_offices(self):
         self.assertEqual(c.parse_offices(PAGE), {"a": {"title": "A {CSV}", "address": "mun. Chișinău"}})
         with self.assertRaises(ValueError):
@@ -103,6 +133,8 @@ class LoadTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(c, "_get", ok):
             self.assertIn("A {CSV}", await self.run_curs())
             await self.run_curs("100", "usd")
+            for word in ("all", "ALL", "все"):
+                self.assertIn("Лучшие курсы", await self.run_curs(word))
         self.assertEqual(ok.await_count, 2)
 
         c._cache["offices"] = (0, c._cache["offices"][1])
