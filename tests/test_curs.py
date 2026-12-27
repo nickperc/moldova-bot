@@ -1,0 +1,121 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from moldovabot.handlers import curs as c
+
+DAY = "2026-12-27"
+
+
+def prov(buy, sell, expired=False, date=DAY, cur="USD"):
+    return {"date": date, "expired": expired, "rates": {cur: {"buy": str(buy), "sell": str(sell)}}}
+
+
+def office(title, address="str. Test 1, mun. Chișinău", type="exchange_office"):
+    return {"title": title, "address": address, "type": type}
+
+
+OFFICES = {
+    "bnm": office("НБМ", type="central_bank"),
+    "bank": office("Zeta <Bank> & Co", type="bank_main_office"),
+    "a": office("A CSV"), "b": office("B CSV"), "old": office("Old CSV"),
+    "balti": office("Balti CSV", "str. Test 2, mun. Bălți"),
+}
+RATES = {
+    "bnm": prov(18.80, 18.80),
+    "bank": prov(18.60, 18.90),
+    "a": prov(18.30, 18.84),
+    "b": prov(18.30, 18.84),
+    "old": prov(18.70, 18.82, expired=True),
+    "balti": prov(18.79, 18.81),
+}
+PAGE = 'x = {"rates": {}, "offices": {"a": {"title": "A {CSV}", "address": "mun. Chi\\u0219in\\u0103u"}}, "z": 1}'
+
+
+class CalcTest(unittest.TestCase):
+    def test_buy_highest_first_grouped_expired_last(self):
+        got = [(o.rate, o.title, o.others, o.expired) for o in c.best_offers(RATES, OFFICES, "USD", "buy")]
+        self.assertEqual(got, [(18.6, "Zeta <Bank> & Co", 0, False), (18.3, "A CSV", 1, False),
+                               (18.7, "Old CSV", 0, True)])
+
+    def test_sell_lowest_first(self):
+        self.assertEqual([o.rate for o in c.best_offers(RATES, OFFICES, "USD", "sell")], [18.84, 18.9, 18.82])
+
+    def test_same_rate_prefers_active_office(self):
+        rates = {"old": prov(18.3, 18.84, expired=True), "b": prov(18.3, 18.84)}
+        offer, = c.best_offers(rates, OFFICES, "USD", "buy")
+        self.assertEqual((offer.title, offer.expired, offer.others), ("B CSV", False, 1))
+
+    def test_previous_day_unknown_office_and_broken_values_are_skipped(self):
+        rates = {"a": prov(18.3, 18.84), "b": prov(18.9, 18.1, date="2026-12-26"),
+                 "nobody": prov(18.9, 18.8), "bank": prov("", 0), "old": {"date": DAY}}
+        for side in ("buy", "sell"):
+            self.assertEqual([o.title for o in c.best_offers(rates, OFFICES, "USD", side)], ["A CSV"])
+
+    def test_suspicious_sell_rate_is_dropped(self):
+        rates = {"bnm": prov(20.08, 20.08), "a": prov(19.6, 20.12), "b": prov(19.6, 20.12),
+                 "bank": prov(19.1, 19.70)}
+        self.assertEqual([o.rate for o in c.best_offers(rates, OFFICES, "USD", "sell")], [20.12])
+
+    def test_market_below_official_rate_is_kept(self):
+        # Рубли обменники продают дешевле курса НБМ — это не ошибка
+        rates = {"bnm": prov(.2284, .2284, cur="RUB"), "a": prov(.19, .22, cur="RUB"),
+                 "b": prov(.19, .22, cur="RUB"), "bank": prov(.19, .21, cur="RUB")}
+        self.assertEqual([o.rate for o in c.best_offers(rates, OFFICES, "RUB", "sell")], [.21, .22])
+
+    def test_parse_args(self):
+        for text, want in {
+            "": (None, ["USD", "EUR"]), "usd": (None, ["USD"]), "100 USD": (100, ["USD"]),
+            "eur 50,5": (50.5, ["EUR"]), "1 000 ron": (1000, ["RON"]), "100usd": (100, ["USD"]),
+            "100": (100, ["USD", "EUR"]), "0 usd": None, "-5 usd": None, "100 jpy": None,
+            "help": None, "1e9 usd": None, "9999999999 usd": None, "100 usd eur": None,
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(c.parse_args(text.split()), want)
+
+    def test_message(self):
+        text = c.build_message(RATES, OFFICES, 100, ["USD"])
+        for part in ("27.12.2026", "100 USD", "<b>1 860</b>", "Zeta &lt;Bank&gt; &amp; Co", "и ещё 1", "⏳", "curs.md"):
+            self.assertIn(part, text)
+        self.assertIn("⏳ <b>1 870</b> — Old CSV", text)   # истёкший курс без медали
+        self.assertNotIn("Balti", text)
+
+    def test_parse_offices(self):
+        self.assertEqual(c.parse_offices(PAGE), {"a": {"title": "A {CSV}", "address": "mun. Chișinău"}})
+        with self.assertRaises(ValueError):
+            c.parse_offices("<html></html>")
+
+
+class LoadTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        c._cache.clear()
+        self.addCleanup(c._cache.clear)
+
+    async def run_curs(self, *args):
+        reply = AsyncMock()
+        await c.curs(SimpleNamespace(message=SimpleNamespace(reply_html=reply)), SimpleNamespace(args=list(args)))
+        reply.assert_awaited_once()
+        return reply.call_args[0][0]
+
+    async def test_cache_and_old_offices_fallback(self):
+        import json
+        ok = AsyncMock(side_effect=lambda s, url: json.dumps(RATES) if url == c.RATES_URL else PAGE)
+        with patch.object(c, "_get", ok):
+            self.assertIn("A {CSV}", await self.run_curs())
+            await self.run_curs("100", "usd")
+        self.assertEqual(ok.await_count, 2)
+
+        c._cache["offices"] = (0, c._cache["offices"][1])
+        with patch.object(c, "_get", AsyncMock(side_effect=ValueError("HTTP 500"))):
+            self.assertIn("A {CSV}", await self.run_curs())
+
+    async def test_site_error_and_bad_input(self):
+        with patch.object(c, "_get", AsyncMock(side_effect=TimeoutError())) as get:
+            self.assertIn("Не удалось", await self.run_curs())
+            get.reset_mock()
+            self.assertIn("/curs 100 usd", await self.run_curs("abc"))
+            get.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
