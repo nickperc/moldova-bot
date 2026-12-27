@@ -13,7 +13,7 @@ moldova_bot/
 │   ├── middleware.py  ← Логирование использования
 │   ├── storage.py     ← База SQLite
 │   └── handlers/      ← Команды, сгруппированные по фиче
-│       (basic, weather, currency, fuel, crypto, news,
+│       (basic, weather, currency, fuel, crypto, curs, news,
 │        cinema, ask, digest, holiday, magarych, social)
 ├── tests/             ← Тесты: python -m unittest
 ├── requirements.txt   ← Зависимости Python
@@ -41,7 +41,8 @@ moldova_bot/
 start - Запустить бота
 help - Список команд
 weather - Погода в Кишинёве
-mdl - Курс молдавского лея
+mdl - Официальный курс лея (НБМ)
+curs - Где выгоднее обменять валюту 💱
 time - Время в Кишинёве
 magarych - Кто за что должен проставиться 🍾
 id - ID чата
@@ -237,7 +238,9 @@ sudo systemctl status moldovabot
 | `/start` | Приветствие |
 | `/help` | Список всех команд |
 | `/weather` | Погода в Кишинёве (реальная) |
-| `/mdl` | Курс лея к USD, EUR, RUB, RON, UAH |
+| `/mdl` | Официальный курс лея к USD, EUR, RUB, RON, UAH |
+| `/curs` | Где в Кишинёве выгоднее сдать и купить USD и EUR (curs.md) |
+| `/curs 100 usd` | То же для суммы; валюты: USD, EUR, GBP, RON, UAH, RUB, CHF |
 | `/time` | Время в Кишинёве |
 | `/id` | ID чата и пользователя |
 | `/magarych` | Кто сколько должен, с кнопками для закрытия |
