@@ -241,6 +241,7 @@ sudo systemctl status moldovabot
 | `/mdl` | Официальный курс лея к USD, EUR, RUB, RON, UAH |
 | `/curs` | Где в Кишинёве выгоднее сдать и купить USD и EUR (curs.md) |
 | `/curs 100 usd` | То же для суммы; валюты: USD, EUR, GBP, RON, UAH, RUB, CHF |
+| `/curs all` | Сводка: лучший курс каждой валюты |
 | `/time` | Время в Кишинёве |
 | `/id` | ID чата и пользователя |
 | `/magarych` | Кто сколько должен, с кнопками для закрытия |

@@ -28,6 +28,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/mdl — Официальный курс лея (НБМ)\n"
         "/curs — Где выгоднее обменять валюту 💱\n"
         "/curs 100 usd — Посчитать обмен суммы\n"
+        "/curs all — Лучшие курсы всех валют\n"
         "/fuel — Цены на топливо по АЗС ⛽\n\n"
         "🍾 <b>Магарыч</b>\n"
         "/magarych — Кто сколько должен\n"

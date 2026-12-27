@@ -28,6 +28,7 @@ BNM = "bnm"             # Нацбанк: официальный курс, де�
 CITY = "chisinau"
 TOP = 3
 MAX_AMOUNT = 1_000_000_000
+FEW_OFFICES = 10        # ночью на сайте остаётся всего несколько пунктов
 
 # Только валюты, которые все пункты указывают за 1 единицу (иены и форинты — вперемешку)
 CURRENCIES = {
@@ -39,7 +40,8 @@ HELP = (
     "💱 <b>Где выгоднее обменять валюту</b>\n\n"
     "/curs — доллар и евро\n"
     "/curs 100 usd — посчитать сумму\n"
-    "/curs ron — другая валюта\n\n"
+    "/curs ron — другая валюта\n"
+    "/curs all — лучшие курсы всех валют\n\n"
     f"<i>Валюты: {', '.join(CURRENCIES)}</i>"
 )
 
@@ -118,7 +120,28 @@ def _rate(provider: dict, currency: str, side: str) -> float | None:
 
 
 def latest_date(rates: dict) -> str:
-    return max(p.get("date") or "" for p in rates.values())
+    """Дата курсов банков и обменников. НБМ не в счёт: он переходит на новый день раньше всех."""
+    dates = [p.get("date") or "" for key, p in rates.items() if key != BNM]
+    return max(dates or [p.get("date") or "" for p in rates.values()])
+
+
+def _city_offices(rates: dict, offices: dict) -> list[tuple[dict, dict]]:
+    """[(курсы, пункт)] в Кишинёве: действующие и истёкшие, но не старше последней даты."""
+    date = latest_date(rates)
+    return [
+        (provider, offices[key])
+        for key, provider in rates.items()
+        if key != BNM and key in offices
+        and CITY in _plain(offices[key].get("address") or "")
+        and (not provider.get("expired") or provider.get("date") == date)
+    ]
+
+
+def _few_note(rates: dict, offices: dict) -> list[str]:
+    count = len(_city_offices(rates, offices))
+    if count >= FEW_OFFICES:
+        return []
+    return [f"⚠️ Сейчас на сайте мало курсов (пунктов: {count}), днём выбор больше"]
 
 
 def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Offer]:
@@ -127,14 +150,10 @@ def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Of
     side="buy"  — пункт покупает валюту, выгоднее высокий курс;
     side="sell" — пункт продаёт валюту, выгоднее низкий.
     """
-    date = latest_date(rates)
     found = []
-    for key, provider in rates.items():
-        office = offices.get(key)
+    for provider, office in _city_offices(rates, offices):
         rate = _rate(provider, currency, side)
-        if key == BNM or not office or rate is None or provider.get("date") != date:
-            continue
-        if CITY in _plain(office.get("address") or ""):
+        if rate is not None:
             found.append((rate, office, bool(provider.get("expired"))))
     if not found:
         return []
@@ -234,7 +253,7 @@ def build_message(rates: dict, offices: dict, amount: float | None, currencies: 
             _side_block("🛒 Купить — заплатишь, лей:", sell, value),
         ]))
 
-    notes = []
+    notes = _few_note(rates, offices)
     if any_expired:
         notes.append("⏳ — срок действия курса истёк, мог измениться")
     notes.append("Перед поездкой уточни курс и часы работы")
@@ -242,16 +261,55 @@ def build_message(rates: dict, offices: dict, amount: float | None, currencies: 
     return "\n\n".join(parts)
 
 
+def _cell(rate: float | None, expired: bool = False) -> str:
+    """Ячейка сводки: у дешёвых валют важны и третий-четвёртый знаки."""
+    if rate is None:
+        return "—".rjust(7)
+    text = f"{rate:.2f}"
+    if rate < 1:
+        whole, digits = f"{rate:.4f}".split(".")
+        text = f"{whole}.{digits.rstrip('0').ljust(2, '0')}"
+    return (text.replace(".", ",") + ("*" if expired else "")).rjust(7)
+
+
+def build_summary(rates: dict, offices: dict) -> str:
+    """Сводка /curs all: лучший курс каждой валюты, по строке на валюту."""
+    year, month, day = latest_date(rates).split("-")
+    rows = ["      " + "Сдать".rjust(7) + "Купить".rjust(8) + "НБМ".rjust(8)]
+    any_expired = False
+    for currency in CURRENCIES:
+        cells = []
+        for side in ("buy", "sell"):
+            offers = best_offers(rates, offices, currency, side)
+            cells.append(_cell(offers[0].rate, offers[0].expired) if offers else _cell(None))
+            any_expired |= bool(offers) and offers[0].expired
+        cells.append(_cell(_rate(rates.get(BNM, {}), currency, "buy")))
+        rows.append(f"{currency}   " + " ".join(cells))
+
+    notes = _few_note(rates, offices)
+    if any_expired:
+        notes.append("* срок действия курса истёк, мог измениться")
+    notes.append("Где именно: /curs usd")
+    return (
+        f"💱 <b>Лучшие курсы в Кишинёве</b>\n<i>Наличные, лей за 1 · курсы от {day}.{month}.{year}</i>\n\n"
+        "<pre>" + "\n".join(rows) + "</pre>\n\n"
+        "<i>" + "\n".join(notes) + "</i>\n"
+        f'Источник: <a href="{SITE_URL}">curs.md</a>'
+    )
+
+
 async def curs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/curs [сумма] [валюта]"""
-    parsed = parse_args(context.args or [])
-    if not parsed:
+    """/curs [сумма] [валюта] | all"""
+    args = context.args or []
+    summary = [a.lower() for a in args] in (["all"], ["все"])
+    parsed = parse_args(args)
+    if not summary and not parsed:
         await update.message.reply_html(HELP)
         return
 
     try:
         rates, offices = await _load()
-        text = build_message(rates, offices, *parsed)
+        text = build_summary(rates, offices) if summary else build_message(rates, offices, *parsed)
     except Exception as e:
         logger.warning(f"Curs error: {type(e).__name__}: {e}")
         text = f'⚠️ Не удалось получить курсы. Попробуй позже или открой <a href="{SITE_URL}">curs.md</a>.'
