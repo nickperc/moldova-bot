@@ -2,6 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telegram.error import BadRequest
+
 from moldovabot.handlers import curs as c
 
 DAY = "2026-12-27"
@@ -55,7 +57,7 @@ class CalcTest(unittest.TestCase):
     def test_after_midnight_only_official_rate_has_new_date(self):
         rates = {"bnm": prov(18.78, 18.78, date="2026-12-28"), "a": prov(18.3, 18.84)}
         self.assertEqual([o.title for o in c.best_offers(rates, OFFICES, "USD", "buy")], ["A CSV"])
-        for text in (c.build_message(rates, OFFICES, None, ["USD"]), c.build_summary(rates, OFFICES)):
+        for text in [c.render(rates, OFFICES, c.Request(currency="USD"), mode)[0] for mode in "sfa"]:
             self.assertIn("27.12.2026", text)
             self.assertIn("пунктов: 1", text)
 
@@ -86,7 +88,7 @@ class CalcTest(unittest.TestCase):
                  "shut": prov(19.91, 20.1, expired=True), "worse": prov(19.85, 20.1, expired=True)}
         got = [(o.title, o.closed) for o in c.best_offers(rates, offices, "USD", "buy")]
         self.assertEqual(got, [("p1", False), ("p2", False), ("p3", False), ("shut", True)])
-        text = c.build_message(rates, offices, None, ["USD"])
+        text = c.build_message(rates, offices, c.Request(currency="USD"))
         self.assertIn("🔒 <b>19,91</b> — shut", text)
         self.assertNotIn("🏦", text)
 
@@ -105,17 +107,72 @@ class CalcTest(unittest.TestCase):
         self.assertEqual([o.rate for o in c.best_offers(rates, OFFICES, "RUB", "sell")], [.21, .22])
 
     def test_parse_args(self):
+        R = c.Request
         for text, want in {
-            "": (None, ["USD", "EUR"]), "usd": (None, ["USD"]), "100 USD": (100, ["USD"]),
-            "eur 50,5": (50.5, ["EUR"]), "1 000 ron": (1000, ["RON"]), "100usd": (100, ["USD"]),
-            "100": (100, ["USD", "EUR"]), "0 usd": None, "-5 usd": None, "100 jpy": None,
-            "help": None, "1e9 usd": None, "9999999999 usd": None, "100 usd eur": None,
+            "": (R(), ""), "usd": (R(currency="USD"), ""), "100 USD": (R(100, "USD"), ""),
+            "eur 50,5": (R(50.5, "EUR"), ""), "1 000 ron": (R(1000, "RON"), ""), "100usd": (R(100, "USD"), ""),
+            "100": (R(100), ""), "all": (R(summary=True), ""), "ВСЕ": (R(summary=True), ""),
+            "balti": (R(), "balti"), "100 usd Бельцы": (R(100, "USD"), "бельцы"),
+            "Новые Анены 1 000 eur": (R(1000, "EUR"), "новые анены"), "all orhei": (R(summary=True), "orhei"),
+            "anenii-noi": (R(), "anenii-noi"),
+            "0 usd": None, "0,001 usd": None, "-5 usd": None, "100 jpy": None, "help": None, "1e9 usd": None,
+            "9999999999 usd": None, "100 usd eur": None, "all usd": None, "<b>": None,
         }.items():
             with self.subTest(text):
                 self.assertEqual(c.parse_args(text.split()), want)
 
+    def test_find_city(self):
+        offices = {str(i): office("x", a) for i, a in enumerate([
+            "str. A 1, or. Cricova, mun. Chișinău", "str. A 2, mun. Bălți", "str. A 3, mun. Hîncești, r-ul Hîncești",
+            "str. A 4, or. Anenii-Noi, r-ul Anenii-Noi", "str. Chișinău 95 (nr. 2), s. Chetrosu, r-ul Anenii-Noi"])}
+        for text, want in {"Bălți": "balti", "balti": "balti", "бельцы": "balti", "КИШИНЕВ": "chisinau",
+                           "Кишинёв": "chisinau", "hâncești": "hincesti", "hancesti": "hincesti",
+                           "новые анены": "anenii noi", "anenii-noi": "anenii noi", "chetrosu": "chetrosu",
+                           "cricova": None, "комрат": None, "paris": None}.items():
+            with self.subTest(text):
+                self.assertEqual(c.find_city(text, offices), want)
+        self.assertEqual(c.city_name("balti", offices), "Бельцы")
+        self.assertEqual(c.city_name("chetrosu", offices), "Chetrosu")
+
+    def test_other_city(self):
+        request = c.Request(100, "USD", city="balti")
+        for mode in "sf":
+            text, _ = c.render(RATES, OFFICES, request, mode)
+            self.assertIn("Бельцы", text)
+            self.assertIn("Balti CSV", text)
+            self.assertNotIn("A CSV", text)
+            self.assertNotIn("мало", text)
+
+    def test_other_city_without_open_offices_or_rates(self):
+        closed = {**RATES, "balti": prov(18.5, 18.8, expired=True)}
+        text, _ = c.render(closed, OFFICES, c.Request(city="balti"), "s")
+        self.assertIn("нет открытых пунктов", text)
+        self.assertIn("🔒", text)
+        text, _ = c.render(RATES, OFFICES, c.Request(city="ialoveni"), "s")
+        self.assertIn("нет курсов для этого города", text)
+
+    def test_suspicious_rate_in_small_city_is_compared_with_country(self):
+        rates = {"bnm": prov(20.08, 20.08), "a": prov(19.6, 20.12), "b": prov(19.6, 20.12), "balti": prov(19.1, 19.70)}
+        self.assertEqual(c.best_offers(rates, OFFICES, "USD", "sell", "balti"), [])
+
+    def test_short_shows_only_best(self):
+        text, keyboard = c.render(RATES, OFFICES, c.Request(100, "USD"), "s")
+        self.assertIn("Сдать: <b>1 860</b> лей — Zeta &lt;Bank&gt; &amp; Co", text)
+        self.assertIn("Купить: <b>1 884</b> лей — A CSV и ещё 1", text)
+        self.assertNotIn("Old CSV", text)
+        self.assertEqual([b.text for b in keyboard.inline_keyboard[0]], ["📋 Подробнее", "🔄 Обновить"])
+
+    def test_view_buttons_fit_telegram_limit(self):
+        for city in [*c.CITY_NAMES, "x" * 20]:
+            for mode in "sfa":
+                request = c.Request(999999999.99, "USD", city=city)
+                for row in c.render(RATES, OFFICES, request, mode)[1].inline_keyboard:
+                    for b in row:
+                        self.assertLessEqual(len(b.callback_data.encode()), 64)
+                        self.assertRegex(b.callback_data, f"{c.VIEW_PATTERN}|{c.CALLBACK_PATTERN}")
+
     def test_message(self):
-        text = c.build_message(RATES, OFFICES, 100, ["USD"])
+        text = c.build_message(RATES, OFFICES, c.Request(100, "USD"))
         for part in ("27.12.2026", "100 USD", "<b>1 860</b>", "Zeta &lt;Bank&gt; &amp; Co", "и ещё 1", "🔒", "🏦", "curs.md"):
             self.assertIn(part, text)
         self.assertIn("🔒 <b>1 870</b> — Old CSV", text)   # закрытый без медали
@@ -124,7 +181,7 @@ class CalcTest(unittest.TestCase):
     def test_summary(self):
         rates = {**RATES, "b": {"date": DAY, "expired": True, "rates": {
             "USD": {"buy": "18.30", "sell": "18.84"}, "RUB": {"buy": "0.1880", "sell": "0.2200"}}}}
-        text = c.build_summary(rates, OFFICES)
+        text = c.build_summary(rates, OFFICES, c.Request(summary=True))
         table = text.split("<pre>")[1].split("</pre>")[0].split("\n")
         rows = {line.split()[0]: line.split()[1:] for line in table[1:]}
         self.assertEqual(list(rows), list(c.CURRENCIES))
@@ -150,12 +207,12 @@ class OfficesTest(unittest.IsolatedAsyncioTestCase):
         self.offices["bank"] = OFFICES["bank"]
 
     def test_buttons_only_for_shared_rates(self):
-        buttons = [b for row in c.build_keyboard(self.rates, self.offices, ["USD"]).inline_keyboard for b in row]
+        buttons = [b for row in c._office_buttons(self.rates, self.offices, c.Request(currency="USD")) for b in row]
         self.assertEqual([b.text for b in buttons], ["💰 Сдать USD 18,30 (75)", "🛒 Купить USD 18,78 (75)"])
         for b in buttons:
             self.assertRegex(b.callback_data, c.CALLBACK_PATTERN)
             self.assertLessEqual(len(b.callback_data), 64)
-        self.assertIsNone(c.build_keyboard({"bank": self.rates["bank"]}, self.offices, ["USD"]))
+        self.assertEqual(c._office_buttons({"bank": self.rates["bank"]}, self.offices, c.Request(currency="USD")), [])
 
     def test_pages_cover_every_office_once(self):
         page, seen = 0, []
@@ -166,7 +223,8 @@ class OfficesTest(unittest.IsolatedAsyncioTestCase):
             following = [b for b in keyboard.inline_keyboard[0] if "Дальше" in b.text]
             if not following:
                 break
-            page = int(following[0].callback_data.split(":")[-1])
+            self.assertRegex(following[0].callback_data, c.CALLBACK_PATTERN)
+            page = int(following[0].callback_data.split(":")[-2])
         self.assertEqual(seen, [f"CSV {i:02} &lt;x&gt;" for i in range(76)])
         self.assertIn("открыто: 75, закрыто: 1", text)
         self.assertIn("CSV 75 &lt;x&gt;</b> 🔒", text)
@@ -225,6 +283,29 @@ class LoadTest(unittest.IsolatedAsyncioTestCase):
             get.reset_mock()
             self.assertIn("/curs 100 usd", await self.run_curs("abc"))
             get.assert_not_called()
+
+    async def test_unknown_city_lists_available(self):
+        with patch.object(c, "_load", AsyncMock(return_value=(RATES, OFFICES))):
+            text = await self.run_curs("париж")
+            self.assertIn("«париж»", text)
+            self.assertIn("Кишинёв, Бельцы", text)
+            self.assertIn("Balti CSV", await self.run_curs("бельцы"))
+
+    async def press(self, data, edit=None):
+        query = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock(side_effect=edit))
+        with patch.object(c, "_load", AsyncMock(return_value=(RATES, OFFICES))):
+            await c.curs_view_callback(SimpleNamespace(callback_query=query), None)
+        query.answer.assert_awaited_once()
+        return query
+
+    async def test_view_and_refresh_edit_same_message(self):
+        query = await self.press("curs:view:f:100.0:USD:chisinau")
+        self.assertIn("Old CSV", query.edit_message_text.call_args[0][0])
+        query = await self.press("curs:refresh:s:0:*:balti")
+        self.assertIn("Бельцы", query.edit_message_text.call_args[0][0])
+        self.assertIn("Обновлено", query.answer.call_args[0][0])
+        query = await self.press("curs:refresh:a:0:*:chisinau", edit=BadRequest("Message is not modified"))
+        self.assertIn("свежие", query.answer.call_args[0][0])
 
 
 if __name__ == "__main__":
