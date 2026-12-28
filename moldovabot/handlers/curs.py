@@ -26,7 +26,8 @@ OFFICES_TTL = 24 * 60 * 60
 RETRY_AFTER = 5 * 60    # пауза после ошибки, если есть старая копия справочника
 
 BNM = "bnm"             # Нацбанк: официальный курс, деньги там не меняют
-CITY = "chisinau"
+# Именно «mun.»: улицы Chișinău и Chișinăului есть и в других городах
+CITY = re.compile(r"\bmun\. ?chisinau\b")
 TOP = 3
 MAX_AMOUNT = 1_000_000_000
 PAGE_SIZE = 15          # пунктов на странице полного списка
@@ -42,6 +43,9 @@ SIDES = {"buy": "💰 Сдать", "sell": "🛒 Купить"}
 
 # curs:{open|page}:{валюта}:{buy|sell}:{курс}:{страница}
 CALLBACK_PATTERN = rf"^curs:(open|page):({'|'.join(CURRENCIES)}):(buy|sell):([0-9.]+):([0-9]+)$"
+
+CLOSED_NOTE = "🔒 — сейчас закрыт или перешёл на ночной курс"
+BANK_NOTE = "🏦 В других отделениях банка курс может отличаться"
 
 HELP = (
     "💱 <b>Где выгоднее обменять валюту</b>\n\n"
@@ -59,8 +63,9 @@ class Offer:
     rate: float
     title: str
     address: str
-    others: int     # сколько ещё пунктов предлагают такой же курс
-    expired: bool
+    others: int     # сколько ещё пунктов предлагают такой же курс (закрытые не в счёт)
+    closed: bool    # все пункты с этим курсом закрыты или перешли на ночной курс
+    is_bank: bool
 
 
 # ── Загрузка ──────────────────────────────────────────────────────────────────
@@ -133,26 +138,29 @@ def latest_date(rates: dict) -> str:
 
 
 def _city_offices(rates: dict, offices: dict) -> list[tuple[dict, dict]]:
-    """[(курсы, пункт)] в Кишинёве: действующие и истёкшие, но не старше последней даты."""
+    """[(курсы, пункт)] в Кишинёве, кроме закрытых со вчерашним или более старым курсом.
+
+    expired на сайте значит «пункт закрыт или перешёл на ночные курсы».
+    """
     date = latest_date(rates)
     return [
         (provider, offices[key])
         for key, provider in rates.items()
         if key != BNM and key in offices
-        and CITY in _plain(offices[key].get("address") or "")
+        and CITY.search(_plain(offices[key].get("address") or ""))
         and (not provider.get("expired") or provider.get("date") == date)
     ]
 
 
 def _few_note(rates: dict, offices: dict) -> list[str]:
-    count = len(_city_offices(rates, offices))
+    count = sum(not provider.get("expired") for provider, _ in _city_offices(rates, offices))
     if count >= FEW_OFFICES:
         return []
-    return [f"⚠️ Сейчас на сайте мало курсов (пунктов: {count}), днём выбор больше"]
+    return [f"⚠️ Сейчас мало действующих курсов (пунктов: {count}), днём выбор больше"]
 
 
 def rate_levels(rates: dict, offices: dict, currency: str, side: str) -> dict[float, list[tuple[dict, bool]]]:
-    """{курс: [(пункт, истёк ли срок)]} для наличных в Кишинёве."""
+    """{курс: [(пункт, закрыт ли)]} для наличных в Кишинёве."""
     found = []
     for provider, office in _city_offices(rates, offices):
         rate = _rate(provider, currency, side)
@@ -171,10 +179,10 @@ def rate_levels(rates: dict, offices: dict, currency: str, side: str) -> dict[fl
         found = [f for f in found if f[0] >= floor]
 
     levels: dict[float, list[tuple[dict, bool]]] = {}
-    for rate, office, expired in found:
-        levels.setdefault(rate, []).append((office, expired))
+    for rate, office, closed in found:
+        levels.setdefault(rate, []).append((office, closed))
     for items in levels.values():
-        # Впереди действующий курс, затем банки, затем по алфавиту
+        # Впереди открытые, затем банки, затем по алфавиту
         items.sort(key=lambda i: (i[1], i[0].get("type") == "exchange_office", i[0].get("title") or ""))
     return levels
 
@@ -184,14 +192,26 @@ def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Of
     Лучшие курсы, по одному пункту на каждый курс.
     side="buy"  — пункт покупает валюту, выгоднее высокий курс;
     side="sell" — пункт продаёт валюту, выгоднее низкий.
+
+    Сначала TOP курсов открытых пунктов. Закрытые добавляются в конец, если открытых
+    не хватает, и ещё один — если его курс лучше последнего из показанных.
     """
     offers = []
     for rate, items in rate_levels(rates, offices, currency, side).items():
-        office, expired = items[0]
-        offers.append(Offer(rate, office.get("title") or "—", office["address"], len(items) - 1, expired))
+        office, closed = items[0]
+        same = sum(c == closed for _, c in items)
+        offers.append(Offer(
+            rate, office.get("title") or "—", office["address"], same - 1, closed,
+            is_bank=office.get("type") == "bank_main_office",
+        ))
 
-    offers.sort(key=lambda o: (o.expired, -o.rate if side == "buy" else o.rate))
-    return offers[:TOP]
+    def value(offer: Offer) -> float:
+        return -offer.rate if side == "buy" else offer.rate
+
+    offers.sort(key=lambda o: (o.closed, value(o)))
+    top = offers[:TOP]
+    better = [o for o in offers[TOP:] if o.closed and value(o) < value(top[-1])]
+    return top + better[:1]
 
 
 # ── Сообщение ─────────────────────────────────────────────────────────────────
@@ -236,9 +256,9 @@ def _side_block(title: str, offers: list[Offer], amount: float) -> str:
     if not offers:
         return f"{title}\nнет данных"
     lines = [title]
-    for medal, o in zip("🥇🥈🥉", offers):
+    for medal, o in zip("🥇🥈🥉🔒", offers):
         more = f" и ещё {o.others} с тем же курсом" if o.others else ""
-        mark = "⏳" if o.expired else medal
+        mark = "🔒" if o.closed else medal
         lines.append(
             f"{mark} <b>{_num(o.rate * amount)}</b> — {escape(o.title)}{more}\n"
             f"     📍 {_map_link(o.address)}"
@@ -249,12 +269,13 @@ def _side_block(title: str, offers: list[Offer], amount: float) -> str:
 def build_message(rates: dict, offices: dict, amount: float | None, currencies: list[str]) -> str:
     year, month, day = latest_date(rates).split("-")
     parts = [f"💱 <b>Обмен валют в Кишинёве</b>\n<i>Наличные · курсы от {day}.{month}.{year}</i>"]
-    any_expired = any_others = False
+    any_closed = any_others = any_bank = False
 
     for currency in currencies:
         buy = best_offers(rates, offices, currency, "buy")
         sell = best_offers(rates, offices, currency, "sell")
-        any_expired |= any(o.expired for o in buy + sell)
+        any_closed |= any(o.closed for o in buy + sell)
+        any_bank |= any(o.is_bank for o in buy + sell)
         any_others |= any(o.others for o in buy + sell)
         official = _rate(rates.get(BNM, {}), currency, "buy")
 
@@ -270,8 +291,10 @@ def build_message(rates: dict, offices: dict, amount: float | None, currencies: 
         ]))
 
     notes = _few_note(rates, offices)
-    if any_expired:
-        notes.append("⏳ — срок действия курса истёк, мог измениться")
+    if any_closed:
+        notes.append(CLOSED_NOTE)
+    if any_bank:
+        notes.append(BANK_NOTE)
     if any_others:
         notes.append("👇 Кнопки — все пункты с этим курсом")
     notes.append("Перед поездкой уточни курс и часы работы")
@@ -305,21 +328,29 @@ def build_offices_page(
     pages = (len(items) - 1) // PAGE_SIZE + 1
     page = min(page, pages - 1)
     start = page * PAGE_SIZE
+    opened = sum(not closed for _, closed in items)
 
-    lines = [f"{SIDES[side]} <b>{currency}</b> по <b>{_cell(rate).strip()}</b> лей · пунктов: {len(items)}"]
+    lines = [f"{SIDES[side]} <b>{currency}</b> по <b>{_cell(rate).strip()}</b> лей · открыто: {opened}"]
+    if opened < len(items):
+        lines[0] += f", закрыто: {len(items) - opened}"
     if pages > 1:
         lines[0] += f"\n<i>Страница {page + 1} из {pages}</i>"
     shown = items[start:start + PAGE_SIZE]
-    for number, (office, expired) in enumerate(shown, start + 1):
-        mark = " ⏳" if expired else ""
+    for number, (office, closed) in enumerate(shown, start + 1):
+        mark = " 🔒" if closed else ""
         lines.append(
             f"{number}. <b>{escape(office.get('title') or '—')}</b>{mark}\n"
             f"     📍 {_map_link(office['address'])}"
         )
-    note = "⏳ — срок действия курса истёк, мог измениться\n" if any(e for _, e in shown) else ""
+    notes = []
+    if any(closed for _, closed in shown):
+        notes.append(CLOSED_NOTE)
+    if any(office.get("type") == "bank_main_office" for office, _ in shown):
+        notes.append(BANK_NOTE)
+    notes.append("Перед поездкой уточни курс и часы работы")
     text = (
         lines[0] + "\n\n" + "\n".join(lines[1:])
-        + f'\n\n<i>{note}Перед поездкой уточни курс и часы работы</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>'
+        + "\n\n<i>" + "\n".join(notes) + f'</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>'
     )
 
     data = f"curs:page:{currency}:{side}:{rate}"
@@ -331,7 +362,7 @@ def build_offices_page(
     return text, InlineKeyboardMarkup([nav]) if nav else None
 
 
-def _cell(rate: float | None, expired: bool = False) -> str:
+def _cell(rate: float | None, closed: bool = False) -> str:
     """Ячейка сводки: у дешёвых валют важны и третий-четвёртый знаки."""
     if rate is None:
         return "—".rjust(7)
@@ -339,26 +370,26 @@ def _cell(rate: float | None, expired: bool = False) -> str:
     if rate < 1:
         whole, digits = f"{rate:.4f}".split(".")
         text = f"{whole}.{digits.rstrip('0').ljust(2, '0')}"
-    return (text.replace(".", ",") + ("*" if expired else "")).rjust(7)
+    return (text.replace(".", ",") + ("*" if closed else "")).rjust(7)
 
 
 def build_summary(rates: dict, offices: dict) -> str:
     """Сводка /curs all: лучший курс каждой валюты, по строке на валюту."""
     year, month, day = latest_date(rates).split("-")
     rows = ["      " + "Сдать".rjust(7) + "Купить".rjust(8) + "НБМ".rjust(8)]
-    any_expired = False
+    any_closed = False
     for currency in CURRENCIES:
         cells = []
         for side in ("buy", "sell"):
             offers = best_offers(rates, offices, currency, side)
-            cells.append(_cell(offers[0].rate, offers[0].expired) if offers else _cell(None))
-            any_expired |= bool(offers) and offers[0].expired
+            cells.append(_cell(offers[0].rate, offers[0].closed) if offers else _cell(None))
+            any_closed |= bool(offers) and offers[0].closed
         cells.append(_cell(_rate(rates.get(BNM, {}), currency, "buy")))
         rows.append(f"{currency}   " + " ".join(cells))
 
     notes = _few_note(rates, offices)
-    if any_expired:
-        notes.append("* срок действия курса истёк, мог измениться")
+    if any_closed:
+        notes.append("* пункт сейчас закрыт или перешёл на ночной курс")
     notes.append("Где именно: /curs usd")
     return (
         f"💱 <b>Лучшие курсы в Кишинёве</b>\n<i>Наличные, лей за 1 · курсы от {day}.{month}.{year}</i>\n\n"

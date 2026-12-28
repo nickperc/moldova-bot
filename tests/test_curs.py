@@ -33,8 +33,8 @@ PAGE = 'x = {"rates": {}, "offices": {"a": {"title": "A {CSV}", "address": "mun.
 
 
 class CalcTest(unittest.TestCase):
-    def test_buy_highest_first_grouped_expired_last(self):
-        got = [(o.rate, o.title, o.others, o.expired) for o in c.best_offers(RATES, OFFICES, "USD", "buy")]
+    def test_buy_highest_first_grouped_closed_last(self):
+        got = [(o.rate, o.title, o.others, o.closed) for o in c.best_offers(RATES, OFFICES, "USD", "buy")]
         self.assertEqual(got, [(18.6, "Zeta <Bank> & Co", 0, False), (18.3, "A CSV", 1, False),
                                (18.7, "Old CSV", 0, True)])
 
@@ -44,7 +44,7 @@ class CalcTest(unittest.TestCase):
     def test_same_rate_prefers_active_office(self):
         rates = {"old": prov(18.3, 18.84, expired=True), "b": prov(18.3, 18.84)}
         offer, = c.best_offers(rates, OFFICES, "USD", "buy")
-        self.assertEqual((offer.title, offer.expired, offer.others), ("B CSV", False, 1))
+        self.assertEqual((offer.title, offer.closed, offer.others), ("B CSV", False, 0))   # закрытый не считаем
 
     def test_previous_day_unknown_office_and_broken_values_are_skipped(self):
         rates = {"a": prov(18.3, 18.84), "b": prov(18.9, 18.1, expired=True, date="2026-12-26"),
@@ -67,6 +67,31 @@ class CalcTest(unittest.TestCase):
     def test_no_warning_when_many_offices(self):
         rates = {f"x{i}": prov(18.3, 18.84) for i in range(10)}
         self.assertEqual(c._few_note(rates, {k: office(k) for k in rates}), [])
+
+    def test_only_chisinau_municipality(self):
+        addresses = {
+            "city": "str. Ismail 33, mun. Chișinău",
+            "suburb": "str. 60 ani ai Biruinţei 11, or. Cricova, mun. Chișinău",
+            "hincesti": "str. Chișinăului 8/A, mun. Hîncești, r-ul Hîncești",
+            "chetrosu": "str. Chișinău 95, s. Chetrosu, r-ul Anenii-Noi",
+        }
+        offices = {k: office(k, a) for k, a in addresses.items()}
+        levels = c.rate_levels({k: prov(18.3, 18.78) for k in offices}, offices, "USD", "sell")
+        self.assertEqual([o["title"] for o, _ in levels[18.78]], ["city", "suburb"])
+
+    def test_better_closed_rate_is_added_after_top(self):
+        # Как Victoriabank: 19,91 лучше третьего места, но уже закрыт
+        offices = {k: office(k) for k in ("p1", "p2", "p3", "p4", "shut", "worse")}
+        rates = {"p1": prov(19.97, 20.1), "p2": prov(19.96, 20.1), "p3": prov(19.90, 20.1), "p4": prov(19.8, 20.1),
+                 "shut": prov(19.91, 20.1, expired=True), "worse": prov(19.85, 20.1, expired=True)}
+        got = [(o.title, o.closed) for o in c.best_offers(rates, offices, "USD", "buy")]
+        self.assertEqual(got, [("p1", False), ("p2", False), ("p3", False), ("shut", True)])
+        text = c.build_message(rates, offices, None, ["USD"])
+        self.assertIn("🔒 <b>19,91</b> — shut", text)
+        self.assertNotIn("🏦", text)
+
+        del rates["shut"]
+        self.assertEqual(len(c.best_offers(rates, offices, "USD", "buy")), 3)
 
     def test_suspicious_sell_rate_is_dropped(self):
         rates = {"bnm": prov(20.08, 20.08), "a": prov(19.6, 20.12), "b": prov(19.6, 20.12),
@@ -91,9 +116,9 @@ class CalcTest(unittest.TestCase):
 
     def test_message(self):
         text = c.build_message(RATES, OFFICES, 100, ["USD"])
-        for part in ("27.12.2026", "100 USD", "<b>1 860</b>", "Zeta &lt;Bank&gt; &amp; Co", "и ещё 1", "⏳", "curs.md"):
+        for part in ("27.12.2026", "100 USD", "<b>1 860</b>", "Zeta &lt;Bank&gt; &amp; Co", "и ещё 1", "🔒", "🏦", "curs.md"):
             self.assertIn(part, text)
-        self.assertIn("⏳ <b>1 870</b> — Old CSV", text)   # истёкший курс без медали
+        self.assertIn("🔒 <b>1 870</b> — Old CSV", text)   # закрытый без медали
         self.assertNotIn("Balti", text)
 
     def test_summary(self):
@@ -103,12 +128,12 @@ class CalcTest(unittest.TestCase):
         table = text.split("<pre>")[1].split("</pre>")[0].split("\n")
         rows = {line.split()[0]: line.split()[1:] for line in table[1:]}
         self.assertEqual(list(rows), list(c.CURRENCIES))
-        # Действующий 18,60 важнее истёкшего 18,70
+        # Открытый 18,60 важнее закрытого 18,70
         self.assertEqual(rows["USD"], ["18,60", "18,84", "18,80"])
         self.assertEqual(rows["RUB"], ["0,188*", "0,22*", "—"])
         self.assertEqual(rows["EUR"], ["—", "—", "—"])
         self.assertEqual(len({len(line) for line in table}), 1)     # колонки ровные
-        self.assertIn("истёк", text)
+        self.assertIn("закрыт", text)
 
     def test_parse_offices(self):
         self.assertEqual(c.parse_offices(PAGE), {"a": {"title": "A {CSV}", "address": "mun. Chișinău"}})
@@ -126,7 +151,7 @@ class OfficesTest(unittest.IsolatedAsyncioTestCase):
 
     def test_buttons_only_for_shared_rates(self):
         buttons = [b for row in c.build_keyboard(self.rates, self.offices, ["USD"]).inline_keyboard for b in row]
-        self.assertEqual([b.text for b in buttons], ["💰 Сдать USD 18,30 (76)", "🛒 Купить USD 18,78 (76)"])
+        self.assertEqual([b.text for b in buttons], ["💰 Сдать USD 18,30 (75)", "🛒 Купить USD 18,78 (75)"])
         for b in buttons:
             self.assertRegex(b.callback_data, c.CALLBACK_PATTERN)
             self.assertLessEqual(len(b.callback_data), 64)
@@ -143,7 +168,8 @@ class OfficesTest(unittest.IsolatedAsyncioTestCase):
                 break
             page = int(following[0].callback_data.split(":")[-1])
         self.assertEqual(seen, [f"CSV {i:02} &lt;x&gt;" for i in range(76)])
-        self.assertIn("⏳", text)
+        self.assertIn("открыто: 75, закрыто: 1", text)
+        self.assertIn("CSV 75 &lt;x&gt;</b> 🔒", text)
 
     async def press(self, data):
         query = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock(), message=None)
