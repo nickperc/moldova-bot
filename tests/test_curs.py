@@ -116,6 +116,58 @@ class CalcTest(unittest.TestCase):
             c.parse_offices("<html></html>")
 
 
+class OfficesTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.offices = {f"x{i:02}": office(f"CSV {i:02} <x>", "str. Mitropolit Gavriil Bănulescu-Bodoni 41 (et. 1), mun. Chișinău")
+                        for i in range(76)}
+        self.rates = {k: prov(18.3, 18.78, expired=k == "x75") for k in self.offices}
+        self.rates["bank"] = prov(18.6, 18.9)
+        self.offices["bank"] = OFFICES["bank"]
+
+    def test_buttons_only_for_shared_rates(self):
+        buttons = [b for row in c.build_keyboard(self.rates, self.offices, ["USD"]).inline_keyboard for b in row]
+        self.assertEqual([b.text for b in buttons], ["💰 Сдать USD 18,30 (76)", "🛒 Купить USD 18,78 (76)"])
+        for b in buttons:
+            self.assertRegex(b.callback_data, c.CALLBACK_PATTERN)
+            self.assertLessEqual(len(b.callback_data), 64)
+        self.assertIsNone(c.build_keyboard({"bank": self.rates["bank"]}, self.offices, ["USD"]))
+
+    def test_pages_cover_every_office_once(self):
+        page, seen = 0, []
+        while True:
+            text, keyboard = c.build_offices_page(self.rates, self.offices, "USD", "sell", 18.78, page)
+            self.assertLess(len(text), 4096)
+            seen += [line.split("<b>")[1].split("</b>")[0] for line in text.split("\n") if line[:1].isdigit()]
+            following = [b for b in keyboard.inline_keyboard[0] if "Дальше" in b.text]
+            if not following:
+                break
+            page = int(following[0].callback_data.split(":")[-1])
+        self.assertEqual(seen, [f"CSV {i:02} &lt;x&gt;" for i in range(76)])
+        self.assertIn("⏳", text)
+
+    async def press(self, data):
+        query = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock(), message=None)
+        bot = SimpleNamespace(send_message=AsyncMock())
+        with patch.object(c, "_load", AsyncMock(return_value=(self.rates, self.offices))):
+            await c.curs_callback(SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=1)),
+                                  SimpleNamespace(bot=bot))
+        query.answer.assert_awaited_once()
+        return query, bot.send_message
+
+    async def test_open_sends_page_edits_and_old_rate_alerts(self):
+        query, send = await self.press("curs:open:USD:sell:18.78:0")
+        send.assert_awaited_once()
+        query.edit_message_text.assert_not_called()
+
+        query, send = await self.press("curs:page:USD:sell:18.78:1")
+        query.edit_message_text.assert_awaited_once()
+        send.assert_not_called()
+
+        query, send = await self.press("curs:open:USD:sell:17.5:0")
+        self.assertTrue(query.answer.call_args.kwargs["show_alert"])
+        send.assert_not_called()
+
+
 class LoadTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         c._cache.clear()
