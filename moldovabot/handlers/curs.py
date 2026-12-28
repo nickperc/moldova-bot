@@ -11,7 +11,8 @@ from statistics import median
 from urllib.parse import quote
 
 import aiohttp
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ BNM = "bnm"             # Нацбанк: официальный курс, де�
 CITY = "chisinau"
 TOP = 3
 MAX_AMOUNT = 1_000_000_000
+PAGE_SIZE = 15          # пунктов на странице полного списка
 FEW_OFFICES = 10        # ночью на сайте остаётся всего несколько пунктов
 
 # Только валюты, которые все пункты указывают за 1 единицу (иены и форинты — вперемешку)
@@ -35,6 +37,11 @@ CURRENCIES = {
     "USD": "🇺🇸", "EUR": "🇪🇺", "GBP": "🇬🇧", "RON": "🇷🇴",
     "UAH": "🇺🇦", "RUB": "🇷🇺", "CHF": "🇨🇭",
 }
+
+SIDES = {"buy": "💰 Сдать", "sell": "🛒 Купить"}
+
+# curs:{open|page}:{валюта}:{buy|sell}:{курс}:{страница}
+CALLBACK_PATTERN = rf"^curs:(open|page):({'|'.join(CURRENCIES)}):(buy|sell):([0-9.]+):([0-9]+)$"
 
 HELP = (
     "💱 <b>Где выгоднее обменять валюту</b>\n\n"
@@ -144,19 +151,15 @@ def _few_note(rates: dict, offices: dict) -> list[str]:
     return [f"⚠️ Сейчас на сайте мало курсов (пунктов: {count}), днём выбор больше"]
 
 
-def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Offer]:
-    """
-    Лучшие курсы наличных в Кишинёве, по одному пункту на каждый курс.
-    side="buy"  — пункт покупает валюту, выгоднее высокий курс;
-    side="sell" — пункт продаёт валюту, выгоднее низкий.
-    """
+def rate_levels(rates: dict, offices: dict, currency: str, side: str) -> dict[float, list[tuple[dict, bool]]]:
+    """{курс: [(пункт, истёк ли срок)]} для наличных в Кишинёве."""
     found = []
     for provider, office in _city_offices(rates, offices):
         rate = _rate(provider, currency, side)
         if rate is not None:
             found.append((rate, office, bool(provider.get("expired"))))
     if not found:
-        return []
+        return {}
 
     if side == "sell":
         # Продажа заметно дешевле и НБМ, и остальных — почти наверняка ошибка в данных
@@ -167,15 +170,24 @@ def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Of
             floor = min(floor, official * 0.99)
         found = [f for f in found if f[0] >= floor]
 
-    levels: dict[float, list] = {}
-    for item in found:
-        levels.setdefault(item[0], []).append(item)
-
-    offers = []
-    for rate, items in levels.items():
+    levels: dict[float, list[tuple[dict, bool]]] = {}
+    for rate, office, expired in found:
+        levels.setdefault(rate, []).append((office, expired))
+    for items in levels.values():
         # Впереди действующий курс, затем банки, затем по алфавиту
-        items.sort(key=lambda f: (f[2], f[1].get("type") == "exchange_office", f[1].get("title") or ""))
-        _, office, expired = items[0]
+        items.sort(key=lambda i: (i[1], i[0].get("type") == "exchange_office", i[0].get("title") or ""))
+    return levels
+
+
+def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Offer]:
+    """
+    Лучшие курсы, по одному пункту на каждый курс.
+    side="buy"  — пункт покупает валюту, выгоднее высокий курс;
+    side="sell" — пункт продаёт валюту, выгоднее низкий.
+    """
+    offers = []
+    for rate, items in rate_levels(rates, offices, currency, side).items():
+        office, expired = items[0]
         offers.append(Offer(rate, office.get("title") or "—", office["address"], len(items) - 1, expired))
 
     offers.sort(key=lambda o: (o.expired, -o.rate if side == "buy" else o.rate))
@@ -215,6 +227,11 @@ def _num(value: float) -> str:
     return text.removesuffix(",00") if value >= 100 else text
 
 
+def _map_link(address: str) -> str:
+    query = quote(re.sub(r"\s*\([^)]*\)", "", address))
+    return f'<a href="https://www.google.com/maps/search/?api=1&amp;query={query}">{escape(address)}</a>'
+
+
 def _side_block(title: str, offers: list[Offer], amount: float) -> str:
     if not offers:
         return f"{title}\nнет данных"
@@ -222,11 +239,9 @@ def _side_block(title: str, offers: list[Offer], amount: float) -> str:
     for medal, o in zip("🥇🥈🥉", offers):
         more = f" и ещё {o.others} с тем же курсом" if o.others else ""
         mark = "⏳" if o.expired else medal
-        query = quote(re.sub(r"\s*\([^)]*\)", "", o.address))
         lines.append(
             f"{mark} <b>{_num(o.rate * amount)}</b> — {escape(o.title)}{more}\n"
-            f'     📍 <a href="https://www.google.com/maps/search/?api=1&amp;query={query}">'
-            f"{escape(o.address)}</a>"
+            f"     📍 {_map_link(o.address)}"
         )
     return "\n".join(lines)
 
@@ -234,12 +249,13 @@ def _side_block(title: str, offers: list[Offer], amount: float) -> str:
 def build_message(rates: dict, offices: dict, amount: float | None, currencies: list[str]) -> str:
     year, month, day = latest_date(rates).split("-")
     parts = [f"💱 <b>Обмен валют в Кишинёве</b>\n<i>Наличные · курсы от {day}.{month}.{year}</i>"]
-    any_expired = False
+    any_expired = any_others = False
 
     for currency in currencies:
         buy = best_offers(rates, offices, currency, "buy")
         sell = best_offers(rates, offices, currency, "sell")
         any_expired |= any(o.expired for o in buy + sell)
+        any_others |= any(o.others for o in buy + sell)
         official = _rate(rates.get(BNM, {}), currency, "buy")
 
         value = amount or 1
@@ -256,9 +272,63 @@ def build_message(rates: dict, offices: dict, amount: float | None, currencies: 
     notes = _few_note(rates, offices)
     if any_expired:
         notes.append("⏳ — срок действия курса истёк, мог измениться")
+    if any_others:
+        notes.append("👇 Кнопки — все пункты с этим курсом")
     notes.append("Перед поездкой уточни курс и часы работы")
     parts.append("<i>" + "\n".join(notes) + f'</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>')
     return "\n\n".join(parts)
+
+
+def build_keyboard(rates: dict, offices: dict, currencies: list[str]) -> InlineKeyboardMarkup | None:
+    """Кнопка на каждый курс, который предлагают несколько пунктов."""
+    rows = []
+    for currency in currencies:
+        for side, label in SIDES.items():
+            buttons = [
+                InlineKeyboardButton(
+                    f"{label} {currency} {_cell(o.rate).strip()} ({o.others + 1})",
+                    callback_data=f"curs:open:{currency}:{side}:{o.rate}:0",
+                )
+                for o in best_offers(rates, offices, currency, side) if o.others
+            ]
+            rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def build_offices_page(
+    rates: dict, offices: dict, currency: str, side: str, rate: float, page: int
+) -> tuple[str, InlineKeyboardMarkup | None] | None:
+    """Страница списка всех пунктов с этим курсом. None, если такого курса уже нет."""
+    items = rate_levels(rates, offices, currency, side).get(rate)
+    if not items:
+        return None
+    pages = (len(items) - 1) // PAGE_SIZE + 1
+    page = min(page, pages - 1)
+    start = page * PAGE_SIZE
+
+    lines = [f"{SIDES[side]} <b>{currency}</b> по <b>{_cell(rate).strip()}</b> лей · пунктов: {len(items)}"]
+    if pages > 1:
+        lines[0] += f"\n<i>Страница {page + 1} из {pages}</i>"
+    shown = items[start:start + PAGE_SIZE]
+    for number, (office, expired) in enumerate(shown, start + 1):
+        mark = " ⏳" if expired else ""
+        lines.append(
+            f"{number}. <b>{escape(office.get('title') or '—')}</b>{mark}\n"
+            f"     📍 {_map_link(office['address'])}"
+        )
+    note = "⏳ — срок действия курса истёк, мог измениться\n" if any(e for _, e in shown) else ""
+    text = (
+        lines[0] + "\n\n" + "\n".join(lines[1:])
+        + f'\n\n<i>{note}Перед поездкой уточни курс и часы работы</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>'
+    )
+
+    data = f"curs:page:{currency}:{side}:{rate}"
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Назад", callback_data=f"{data}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("Дальше ▶️", callback_data=f"{data}:{page + 1}"))
+    return text, InlineKeyboardMarkup([nav]) if nav else None
 
 
 def _cell(rate: float | None, expired: bool = False) -> str:
@@ -307,10 +377,52 @@ async def curs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_html(HELP)
         return
 
+    keyboard = None
     try:
         rates, offices = await _load()
-        text = build_summary(rates, offices) if summary else build_message(rates, offices, *parsed)
+        if summary:
+            text = build_summary(rates, offices)
+        else:
+            text = build_message(rates, offices, *parsed)
+            keyboard = build_keyboard(rates, offices, parsed[1])
     except Exception as e:
         logger.warning(f"Curs error: {type(e).__name__}: {e}")
         text = f'⚠️ Не удалось получить курсы. Попробуй позже или открой <a href="{SITE_URL}">curs.md</a>.'
-    await update.message.reply_html(text, disable_web_page_preview=True)
+    await update.message.reply_html(text, disable_web_page_preview=True, reply_markup=keyboard)
+
+
+async def curs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Кнопки /curs: открыть список пунктов новым сообщением или перелистнуть его."""
+    query = update.callback_query
+    action, currency, side, rate, page = re.match(CALLBACK_PATTERN, query.data).groups()
+
+    try:
+        rates, offices = await _load()
+        result = build_offices_page(rates, offices, currency, side, float(rate), int(page))
+    except Exception as e:
+        logger.warning(f"Curs callback error: {type(e).__name__}: {e}")
+        await query.answer("⚠️ Не удалось получить курсы. Попробуй позже!", show_alert=True)
+        return
+    if not result:
+        await query.answer("Курсы уже обновились. Набери /curs ещё раз.", show_alert=True)
+        return
+
+    await query.answer()
+    text, keyboard = result
+    if action == "page":
+        try:
+            await query.edit_message_text(
+                text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True
+            )
+        except BadRequest as e:  # двойное нажатие: страница уже открыта
+            logger.debug(f"Curs page not edited: {e}")
+        return
+    in_topic = getattr(query.message, "is_topic_message", False)
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        message_thread_id=query.message.message_thread_id if in_topic else None,
+        text=text,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
