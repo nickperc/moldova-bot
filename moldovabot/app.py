@@ -13,6 +13,7 @@ from telegram.ext import (
 from . import storage
 from .config import BOT_TOKEN, DB_IS_EPHEMERAL, DB_PATH, MORNING_CHAT_ID
 from .handlers import (
+    alerts,
     ask,
     basic,
     cinema,
@@ -43,7 +44,7 @@ def main() -> None:
     storage.init_db()
     logger.info(f"💾 База данных: {DB_PATH}")
     if DB_IS_EPHEMERAL:
-        logger.warning("⚠️ Volume не подключён: магарычи сотрутся при следующем деплое! См. README.")
+        logger.warning("⚠️ Volume не подключён: магарычи и настройки уведомлений сотрутся при следующем деплое! См. README.")
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -75,6 +76,11 @@ def main() -> None:
 
     app.add_handler(CommandHandler("magarych", magarych.magarych, filters=filters.UpdateType.MESSAGE))
     app.add_handler(CallbackQueryHandler(magarych.magarych_callback, pattern=r"^magarych:\d+$"))
+    app.add_handler(CommandHandler("alerts", alerts.alerts, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CallbackQueryHandler(
+        alerts.alerts_callback, pattern=rf"^alerts:(now|toggle:({'|'.join(alerts.KINDS)}))$"
+    ))
+    alerts.schedule(app)
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, magarych.migrate))
 
     # ── Утренний дайджест (ежедневно в 08:00 по Кишинёву) ────────────────────

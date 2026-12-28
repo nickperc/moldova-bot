@@ -1,6 +1,6 @@
 import logging
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import date, datetime
 
 import aiohttp
 from telegram import Update
@@ -9,13 +9,13 @@ from telegram.ext import ContextTypes
 logger = logging.getLogger(__name__)
 
 
-async def _fetch_bnm_rates() -> tuple[dict[str, float], str]:
+async def _fetch_bnm_rates(day: date | None = None) -> tuple[dict[str, float], str]:
     """
     Fetches official BNM (National Bank of Moldova) exchange rates via XML feed.
     Returns ({CharCode: mdl_per_1_unit}, date_str).
     Nominal is already divided out — all values are MDL per 1 unit.
     """
-    today = datetime.now().strftime("%d.%m.%Y")
+    today = (day or datetime.now()).strftime("%d.%m.%Y")
     url = f"https://www.bnm.md/en/official_exchange_rates?get_xml=1&date={today}"
     async with aiohttp.ClientSession() as session:
         async with session.get(
