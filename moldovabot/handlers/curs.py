@@ -1,11 +1,13 @@
-"""/curs — где в Кишинёве выгоднее обменять валюту (данные curs.md)."""
+"""/curs — где выгоднее обменять валюту (данные curs.md)."""
 import asyncio
 import json
 import logging
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
+from datetime import datetime
 from html import escape
 from statistics import median
 from urllib.parse import quote
@@ -14,6 +16,8 @@ import aiohttp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
+
+from ..timeutil import now_chisinau
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +30,9 @@ OFFICES_TTL = 24 * 60 * 60
 RETRY_AFTER = 5 * 60    # пауза после ошибки, если есть старая копия справочника
 
 BNM = "bnm"             # Нацбанк: официальный курс, деньги там не меняют
-# Именно «mun.»: улицы Chișinău и Chișinăului есть и в других городах
-CITY = re.compile(r"\bmun\. ?chisinau\b")
+CHISINAU = "chisinau"
+# Населённый пункт в адресе; последний — главный: «or. Cricova, mun. Chișinău» → Кишинёв
+_PLACE = re.compile(r"(?:^|[ ,])(?:mun|or|s|com|sat)\. ?([^,()]+)")
 TOP = 3
 MAX_AMOUNT = 1_000_000_000
 PAGE_SIZE = 15          # пунктов на странице полного списка
@@ -41,8 +46,22 @@ CURRENCIES = {
 
 SIDES = {"buy": "💰 Сдать", "sell": "🛒 Купить"}
 
-# curs:{open|page}:{валюта}:{buy|sell}:{курс}:{страница}
-CALLBACK_PATTERN = rf"^curs:(open|page):({'|'.join(CURRENCIES)}):(buy|sell):([0-9.]+):([0-9]+)$"
+# curs:{open|page}:{валюта}:{buy|sell}:{курс}:{страница}[:{город}]; у старых кнопок города нет
+CALLBACK_PATTERN = rf"^curs:(open|page):({'|'.join(CURRENCIES)}):(buy|sell):([0-9.]+):([0-9]+)(?::([a-z ]+))?$"
+# curs:{view|refresh}:{s — кратко, f — подробно, a — все валюты}:{сумма или 0}:{валюта или *}:{город}
+VIEW_PATTERN = rf"^curs:(view|refresh):([sfa]):([0-9.]+):({'|'.join(CURRENCIES)}|\*):([a-z ]+)$"
+
+# Как города называют по-русски. Первое название показываем в ответе
+CITY_NAMES = {
+    "chisinau": ("Кишинёв",), "balti": ("Бельцы",), "orhei": ("Орхей", "Оргеев"),
+    "causeni": ("Каушаны",), "floresti": ("Флорешты",), "ungheni": ("Унгены",),
+    "edinet": ("Единцы", "Единец"), "ialoveni": ("Яловены",), "hincesti": ("Хынчешты",),
+    "singerei": ("Сынжерей", "Сынжерея"), "drochia": ("Дрокия",), "soroca": ("Сороки", "Сорока"),
+    "anenii noi": ("Новые Анены",), "lipcani": ("Липканы",), "briceni": ("Бричаны",),
+    "nisporeni": ("Ниспорены",), "rezina": ("Резина",), "stefan voda": ("Штефан-Водэ",),
+    "glodeni": ("Глодяны",), "cahul": ("Кагул",), "falesti": ("Фалешты",),
+    "straseni": ("Страшены",), "comrat": ("Комрат",),
+}
 
 CLOSED_NOTE = "🔒 — сейчас закрыт или перешёл на ночной курс"
 BANK_NOTE = "🏦 В других отделениях банка курс может отличаться"
@@ -52,7 +71,8 @@ HELP = (
     "/curs — доллар и евро\n"
     "/curs 100 usd — посчитать сумму\n"
     "/curs ron — другая валюта\n"
-    "/curs all — лучшие курсы всех валют\n\n"
+    "/curs all — лучшие курсы всех валют\n"
+    "/curs balti — другой город, можно вместе: /curs 100 usd бельцы\n\n"
     f"<i>Валюты: {', '.join(CURRENCIES)}</i>"
 )
 
@@ -68,10 +88,24 @@ class Offer:
     is_bank: bool
 
 
+@dataclass(frozen=True)
+class Request:
+    """Что спросили: /curs [сумма] [валюта] [город] или /curs all [город]."""
+    amount: float | None = None
+    currency: str | None = None     # None — доллар и евро
+    summary: bool = False
+    city: str = CHISINAU
+
+    @property
+    def currencies(self) -> list[str]:
+        return [self.currency] if self.currency else ["USD", "EUR"]
+
+
 # ── Загрузка ──────────────────────────────────────────────────────────────────
 
 _cache: dict[str, tuple[float, dict]] = {}   # ключ → (годен до, данные)
 _lock = asyncio.Lock()
+_loaded_at: datetime | None = None    # когда курсы последний раз взяты с сайта
 
 
 def parse_offices(html: str) -> dict[str, dict]:
@@ -92,6 +126,7 @@ async def _get(session: aiohttp.ClientSession, url: str) -> str:
 
 async def _load() -> tuple[dict, dict]:
     """(курсы, справочник пунктов) из кеша или с сайта."""
+    global _loaded_at
     async with _lock:   # одновременные команды не должны грузить сайт дважды
         now = time.monotonic()
         need = [k for k in ("rates", "offices") if k not in _cache or _cache[k][0] <= now]
@@ -102,6 +137,7 @@ async def _load() -> tuple[dict, dict]:
                     if not isinstance(rates, dict) or not rates:
                         raise ValueError("пустой ответ с курсами")
                     _cache["rates"] = (now + RATES_TTL, rates)
+                    _loaded_at = now_chisinau()
                 if "offices" in need:
                     try:
                         offices = parse_offices(await _get(session, SITE_URL))
@@ -123,6 +159,49 @@ def _plain(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
 
 
+def _slug(text: str) -> str:
+    """'Anenii-Noi' → 'anenii noi'"""
+    return " ".join(_plain(text).replace("-", " ").split())
+
+
+def city_of(office: dict) -> str:
+    places = _PLACE.findall(office.get("address") or "")
+    return _slug(places[-1]) if places else ""
+
+
+def city_name(city: str, offices: dict) -> str:
+    """По-русски, а для сёл без перевода — как в адресе."""
+    if city in CITY_NAMES:
+        return CITY_NAMES[city][0]
+    for office in offices.values():
+        if city_of(office) == city:
+            return _PLACE.findall(office["address"])[-1].strip()
+    return city
+
+
+def find_city(text: str, offices: dict) -> str | None:
+    """Город по названию на русском или румынском, с диакритикой или без."""
+    wanted = _slug(text)
+    known = {city_of(o) for o in offices.values()} - {""}
+    for city, names in CITY_NAMES.items():
+        if wanted in map(_slug, names):
+            wanted = city
+    if wanted in known:
+        return wanted
+    # Hîncești и Hâncești — одно и то же
+    for city in known:
+        if city.replace("a", "i") == wanted.replace("a", "i"):
+            return city
+    return None
+
+
+def cities_with_rates(rates: dict, offices: dict) -> list[str]:
+    """Названия городов, где сейчас есть курсы; где пунктов больше, те первые."""
+    counts = Counter(city_of(offices[k]) for k in rates if k != BNM and k in offices)
+    counts.pop("", None)
+    return [city_name(city, offices) for city, _ in counts.most_common()]
+
+
 def _rate(provider: dict, currency: str, side: str) -> float | None:
     try:
         value = float(provider["rates"][currency][side])
@@ -137,8 +216,8 @@ def latest_date(rates: dict) -> str:
     return max(dates or [p.get("date") or "" for p in rates.values()])
 
 
-def _city_offices(rates: dict, offices: dict) -> list[tuple[dict, dict]]:
-    """[(курсы, пункт)] в Кишинёве, кроме закрытых со вчерашним или более старым курсом.
+def _offices_with_rates(rates: dict, offices: dict) -> list[tuple[dict, dict]]:
+    """[(курсы, пункт)] по всей стране, кроме закрытых со вчерашним или более старым курсом.
 
     expired на сайте значит «пункт закрыт или перешёл на ночные курсы».
     """
@@ -147,22 +226,31 @@ def _city_offices(rates: dict, offices: dict) -> list[tuple[dict, dict]]:
         (provider, offices[key])
         for key, provider in rates.items()
         if key != BNM and key in offices
-        and CITY.search(_plain(offices[key].get("address") or ""))
         and (not provider.get("expired") or provider.get("date") == date)
     ]
 
 
-def _few_note(rates: dict, offices: dict) -> list[str]:
-    count = sum(not provider.get("expired") for provider, _ in _city_offices(rates, offices))
+def _few_note(rates: dict, offices: dict, city: str = CHISINAU) -> list[str]:
+    opened = [
+        not provider.get("expired")
+        for provider, office in _offices_with_rates(rates, offices) if city_of(office) == city
+    ]
+    count = sum(opened)
+    if city != CHISINAU:    # в других городах пунктов мало всегда
+        if not opened:
+            return ["⚠️ На сайте сейчас нет курсов для этого города"]
+        return [] if count else ["⚠️ Сейчас нет открытых пунктов"]
     if count >= FEW_OFFICES:
         return []
     return [f"⚠️ Сейчас мало действующих курсов (пунктов: {count}), днём выбор больше"]
 
 
-def rate_levels(rates: dict, offices: dict, currency: str, side: str) -> dict[float, list[tuple[dict, bool]]]:
-    """{курс: [(пункт, закрыт ли)]} для наличных в Кишинёве."""
+def rate_levels(
+    rates: dict, offices: dict, currency: str, side: str, city: str = CHISINAU
+) -> dict[float, list[tuple[dict, bool]]]:
+    """{курс: [(пункт, закрыт ли)]} для наличных в городе."""
     found = []
-    for provider, office in _city_offices(rates, offices):
+    for provider, office in _offices_with_rates(rates, offices):
         rate = _rate(provider, currency, side)
         if rate is not None:
             found.append((rate, office, bool(provider.get("expired"))))
@@ -170,7 +258,8 @@ def rate_levels(rates: dict, offices: dict, currency: str, side: str) -> dict[fl
         return {}
 
     if side == "sell":
-        # Продажа заметно дешевле и НБМ, и остальных — почти наверняка ошибка в данных
+        # Продажа заметно дешевле и НБМ, и остальных — почти наверняка ошибка в данных.
+        # Сравниваем по всей стране: в маленьком городе сравнить не с чем
         middle = median(rate for rate, _, _ in found)
         floor = middle - max(middle * 0.015, 0.0101)
         official = _rate(rates.get(BNM, {}), currency, side)
@@ -180,14 +269,17 @@ def rate_levels(rates: dict, offices: dict, currency: str, side: str) -> dict[fl
 
     levels: dict[float, list[tuple[dict, bool]]] = {}
     for rate, office, closed in found:
-        levels.setdefault(rate, []).append((office, closed))
+        if city_of(office) == city:
+            levels.setdefault(rate, []).append((office, closed))
     for items in levels.values():
         # Впереди открытые, затем банки, затем по алфавиту
         items.sort(key=lambda i: (i[1], i[0].get("type") == "exchange_office", i[0].get("title") or ""))
     return levels
 
 
-def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Offer]:
+def best_offers(
+    rates: dict, offices: dict, currency: str, side: str, city: str = CHISINAU
+) -> list[Offer]:
     """
     Лучшие курсы, по одному пункту на каждый курс.
     side="buy"  — пункт покупает валюту, выгоднее высокий курс;
@@ -197,7 +289,7 @@ def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Of
     не хватает, и ещё один — если его курс лучше последнего из показанных.
     """
     offers = []
-    for rate, items in rate_levels(rates, offices, currency, side).items():
+    for rate, items in rate_levels(rates, offices, currency, side, city).items():
         office, closed = items[0]
         same = sum(c == closed for _, c in items)
         offers.append(Offer(
@@ -216,29 +308,34 @@ def best_offers(rates: dict, offices: dict, currency: str, side: str) -> list[Of
 
 # ── Сообщение ─────────────────────────────────────────────────────────────────
 
-def parse_args(args: list[str]) -> tuple[float | None, list[str]] | None:
-    """(сумма, валюты) или None, если не разобрали."""
-    amount, currency = None, None
-    # «100usd» и «1 000 usd» тоже понятны
-    match = re.fullmatch(r"([0-9 ]+(?:[.,][0-9]+)?)?([a-z]{3})?", " ".join(args).lower().strip())
-    if not match:
-        # Валюта впереди: «usd 100»
-        match = re.fullmatch(r"([a-z]{3}) ?([0-9 ]+(?:[.,][0-9]+)?)", " ".join(args).lower().strip())
-        if not match:
-            return None
-        currency, number = match.groups()
-    else:
-        number, currency = match.groups()
-
-    if number:
-        amount = float(number.replace(" ", "").replace(",", ".") or 0)
+def parse_args(args: list[str]) -> tuple[Request, str] | None:
+    """(запрос, город как его написали) или None, если не разобрали. Порядок слов любой."""
+    text = " ".join(args).lower()
+    numbers = re.findall(r"[0-9][0-9 ]*(?:[.,][0-9]+)?", text)
+    if len(numbers) > 1:
+        return None
+    amount = None
+    if numbers:
+        text = text.replace(numbers[0], " ", 1)
+        amount = round(float(numbers[0].replace(" ", "").replace(",", ".")), 2)
         if not 0 < amount <= MAX_AMOUNT:
             return None
-    if currency and currency.upper() not in CURRENCIES:
+
+    currencies, city, summary = [], [], False
+    for word in text.split():
+        if word.upper() in CURRENCIES:
+            currencies.append(word.upper())
+        elif word in ("all", "все"):
+            summary = True
+        else:
+            city.append(word)
+    if len(currencies) > 1 or (summary and (amount or currencies)):
         return None
-    if currency:
-        return amount, [currency.upper()]
-    return amount, ["USD", "EUR"]
+    name = " ".join(city)
+    # Три латинские буквы — это неизвестная валюта, а не город
+    if name and (name == "help" or re.fullmatch(r"[a-z]{3}", name) or not re.fullmatch(r"[^\W\d_]+(?:[ -][^\W\d_]+)*", name)):
+        return None
+    return Request(amount, currencies[0] if currencies else None, summary), name
 
 
 def _num(value: float) -> str:
@@ -266,31 +363,74 @@ def _side_block(title: str, offers: list[Offer], amount: float) -> str:
     return "\n".join(lines)
 
 
-def build_message(rates: dict, offices: dict, amount: float | None, currencies: list[str]) -> str:
+def _title(name: str, request: Request, rates: dict, offices: dict, unit: str = "") -> str:
     year, month, day = latest_date(rates).split("-")
-    parts = [f"💱 <b>Обмен валют в Кишинёве</b>\n<i>Наличные · курсы от {day}.{month}.{year}</i>"]
+    updated = f" · обновлено в {_loaded_at:%H:%M}" if _loaded_at else ""
+    return (
+        f"💱 <b>{name} · {escape(city_name(request.city, offices))}</b>\n"
+        f"<i>Наличные{unit} · курсы от {day}.{month}.{year}{updated}</i>"
+    )
+
+
+def _currency_header(rates: dict, currency: str, value: float) -> str:
+    shown = f"{value:,.2f}".replace(",", " ").replace(".", ",").removesuffix(",00")
+    header = f"{CURRENCIES[currency]} <b>{shown} {currency}</b>"
+    official = _rate(rates.get(BNM, {}), currency, "buy")
+    return header + (f" · НБМ {_num(official * value)}" if official else "")
+
+
+def _footer(notes: list[str]) -> str:
+    return "<i>" + "\n".join(notes) + f'</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>'
+
+
+def build_short(rates: dict, offices: dict, request: Request) -> str:
+    """Краткий ответ: только лучшее место, чтобы сдать и чтобы купить."""
+    parts = [_title("Обмен валют", request, rates, offices)]
+    value = request.amount or 1
+    any_closed = False
+    for currency in request.currencies:
+        lines = [_currency_header(rates, currency, value)]
+        for side, label in (("buy", "💰 Сдать"), ("sell", "🛒 Купить")):
+            offers = best_offers(rates, offices, currency, side, request.city)
+            if not offers:
+                lines.append(f"{label}: нет данных")
+                continue
+            best = offers[0]
+            any_closed |= best.closed
+            more = f" и ещё {best.others}" if best.others else ""
+            lines.append(
+                f"{label}: <b>{_num(best.rate * value)}</b> лей — {escape(best.title)}{more}"
+                f"{' 🔒' if best.closed else ''}\n     📍 {_map_link(best.address)}"
+            )
+        parts.append("\n".join(lines))
+
+    notes = _few_note(rates, offices, request.city)
+    if any_closed:
+        notes.append(CLOSED_NOTE)
+    notes.append("Перед поездкой уточни курс и часы работы")
+    parts.append(_footer(notes))
+    return "\n\n".join(parts)
+
+
+def build_message(rates: dict, offices: dict, request: Request) -> str:
+    """Подробный ответ: топ мест по каждой валюте."""
+    parts = [_title("Обмен валют", request, rates, offices)]
+    value = request.amount or 1
     any_closed = any_others = any_bank = False
 
-    for currency in currencies:
-        buy = best_offers(rates, offices, currency, "buy")
-        sell = best_offers(rates, offices, currency, "sell")
+    for currency in request.currencies:
+        buy = best_offers(rates, offices, currency, "buy", request.city)
+        sell = best_offers(rates, offices, currency, "sell", request.city)
         any_closed |= any(o.closed for o in buy + sell)
         any_bank |= any(o.is_bank for o in buy + sell)
         any_others |= any(o.others for o in buy + sell)
-        official = _rate(rates.get(BNM, {}), currency, "buy")
-
-        value = amount or 1
-        shown = f"{value:,.2f}".replace(",", " ").replace(".", ",").removesuffix(",00")
-        header = f"{CURRENCIES[currency]} <b>{shown} {currency}</b>"
-        if official:
-            header += f" · НБМ {_num(official * value)}"
         parts.append("\n".join([
-            header,
+            _currency_header(rates, currency, value),
             _side_block("💰 Сдать — получишь, лей:", buy, value),
             _side_block("🛒 Купить — заплатишь, лей:", sell, value),
         ]))
 
-    notes = _few_note(rates, offices)
+    notes = _few_note(rates, offices, request.city)
     if any_closed:
         notes.append(CLOSED_NOTE)
     if any_bank:
@@ -298,31 +438,49 @@ def build_message(rates: dict, offices: dict, amount: float | None, currencies: 
     if any_others:
         notes.append("👇 Кнопки — все пункты с этим курсом")
     notes.append("Перед поездкой уточни курс и часы работы")
-    parts.append("<i>" + "\n".join(notes) + f'</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>')
+    parts.append(_footer(notes))
     return "\n\n".join(parts)
 
 
-def build_keyboard(rates: dict, offices: dict, currencies: list[str]) -> InlineKeyboardMarkup | None:
+def _view_button(text: str, action: str, mode: str, request: Request) -> InlineKeyboardButton:
+    data = f"curs:{action}:{mode}:{request.amount or 0}:{request.currency or '*'}:{request.city}"
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+def _office_buttons(rates: dict, offices: dict, request: Request) -> list[list[InlineKeyboardButton]]:
     """Кнопка на каждый курс, который предлагают несколько пунктов."""
     rows = []
-    for currency in currencies:
+    for currency in request.currencies:
         for side, label in SIDES.items():
             buttons = [
                 InlineKeyboardButton(
                     f"{label} {currency} {_cell(o.rate).strip()} ({o.others + 1})",
-                    callback_data=f"curs:open:{currency}:{side}:{o.rate}:0",
+                    callback_data=f"curs:open:{currency}:{side}:{o.rate}:0:{request.city}",
                 )
-                for o in best_offers(rates, offices, currency, side) if o.others
+                for o in best_offers(rates, offices, currency, side, request.city) if o.others
             ]
             rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    return InlineKeyboardMarkup(rows) if rows else None
+    return rows
+
+
+def render(rates: dict, offices: dict, request: Request, mode: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Ответ и кнопки. mode: s — кратко, f — подробно, a — сводка по всем валютам."""
+    refresh = _view_button("🔄 Обновить", "refresh", mode, request)
+    if mode == "a":
+        return build_summary(rates, offices, request), InlineKeyboardMarkup([[refresh]])
+    if mode == "f":
+        rows = _office_buttons(rates, offices, request)
+        rows.append([_view_button("◀️ Кратко", "view", "s", request), refresh])
+        return build_message(rates, offices, request), InlineKeyboardMarkup(rows)
+    rows = [[_view_button("📋 Подробнее", "view", "f", request), refresh]]
+    return build_short(rates, offices, request), InlineKeyboardMarkup(rows)
 
 
 def build_offices_page(
-    rates: dict, offices: dict, currency: str, side: str, rate: float, page: int
+    rates: dict, offices: dict, currency: str, side: str, rate: float, page: int, city: str = CHISINAU
 ) -> tuple[str, InlineKeyboardMarkup | None] | None:
     """Страница списка всех пунктов с этим курсом. None, если такого курса уже нет."""
-    items = rate_levels(rates, offices, currency, side).get(rate)
+    items = rate_levels(rates, offices, currency, side, city).get(rate)
     if not items:
         return None
     pages = (len(items) - 1) // PAGE_SIZE + 1
@@ -348,17 +506,14 @@ def build_offices_page(
     if any(office.get("type") == "bank_main_office" for office, _ in shown):
         notes.append(BANK_NOTE)
     notes.append("Перед поездкой уточни курс и часы работы")
-    text = (
-        lines[0] + "\n\n" + "\n".join(lines[1:])
-        + "\n\n<i>" + "\n".join(notes) + f'</i>\nИсточник: <a href="{SITE_URL}">curs.md</a>'
-    )
+    text = "\n\n".join([lines[0], "\n".join(lines[1:]), _footer(notes)])
 
     data = f"curs:page:{currency}:{side}:{rate}"
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("◀️ Назад", callback_data=f"{data}:{page - 1}"))
+        nav.append(InlineKeyboardButton("◀️ Назад", callback_data=f"{data}:{page - 1}:{city}"))
     if page < pages - 1:
-        nav.append(InlineKeyboardButton("Дальше ▶️", callback_data=f"{data}:{page + 1}"))
+        nav.append(InlineKeyboardButton("Дальше ▶️", callback_data=f"{data}:{page + 1}:{city}"))
     return text, InlineKeyboardMarkup([nav]) if nav else None
 
 
@@ -373,63 +528,90 @@ def _cell(rate: float | None, closed: bool = False) -> str:
     return (text.replace(".", ",") + ("*" if closed else "")).rjust(7)
 
 
-def build_summary(rates: dict, offices: dict) -> str:
+def build_summary(rates: dict, offices: dict, request: Request) -> str:
     """Сводка /curs all: лучший курс каждой валюты, по строке на валюту."""
-    year, month, day = latest_date(rates).split("-")
     rows = ["      " + "Сдать".rjust(7) + "Купить".rjust(8) + "НБМ".rjust(8)]
     any_closed = False
     for currency in CURRENCIES:
         cells = []
         for side in ("buy", "sell"):
-            offers = best_offers(rates, offices, currency, side)
+            offers = best_offers(rates, offices, currency, side, request.city)
             cells.append(_cell(offers[0].rate, offers[0].closed) if offers else _cell(None))
             any_closed |= bool(offers) and offers[0].closed
         cells.append(_cell(_rate(rates.get(BNM, {}), currency, "buy")))
         rows.append(f"{currency}   " + " ".join(cells))
 
-    notes = _few_note(rates, offices)
+    notes = _few_note(rates, offices, request.city)
     if any_closed:
         notes.append("* пункт сейчас закрыт или перешёл на ночной курс")
-    notes.append("Где именно: /curs usd")
-    return (
-        f"💱 <b>Лучшие курсы в Кишинёве</b>\n<i>Наличные, лей за 1 · курсы от {day}.{month}.{year}</i>\n\n"
-        "<pre>" + "\n".join(rows) + "</pre>\n\n"
-        "<i>" + "\n".join(notes) + "</i>\n"
-        f'Источник: <a href="{SITE_URL}">curs.md</a>'
-    )
+    where = "" if request.city == CHISINAU else f" {city_name(request.city, offices).lower()}"
+    notes.append(f"Где именно: /curs usd{escape(where)}")
+    title = _title("Лучшие курсы", request, rates, offices, unit=", лей за 1")
+    return "\n\n".join([title, "<pre>" + "\n".join(rows) + "</pre>", _footer(notes)])
 
 
 async def curs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/curs [сумма] [валюта] | all"""
-    args = context.args or []
-    summary = [a.lower() for a in args] in (["all"], ["все"])
-    parsed = parse_args(args)
-    if not summary and not parsed:
+    """/curs [сумма] [валюта] [город] | all [город]"""
+    parsed = parse_args(context.args or [])
+    if not parsed:
         await update.message.reply_html(HELP)
         return
+    request, name = parsed
 
     keyboard = None
     try:
         rates, offices = await _load()
-        if summary:
-            text = build_summary(rates, offices)
+        city = find_city(name, offices) if name else CHISINAU
+        if city:
+            text, keyboard = render(rates, offices, replace(request, city=city), "a" if request.summary else "s")
         else:
-            text = build_message(rates, offices, *parsed)
-            keyboard = build_keyboard(rates, offices, parsed[1])
+            text = (
+                f"❓ Не нашёл город «{escape(name[:40])}».\n\n"
+                f"Сейчас курсы есть здесь: {escape(', '.join(cities_with_rates(rates, offices)))}\n\n"
+                "Как пользоваться: /curs help"
+            )
     except Exception as e:
         logger.warning(f"Curs error: {type(e).__name__}: {e}")
         text = f'⚠️ Не удалось получить курсы. Попробуй позже или открой <a href="{SITE_URL}">curs.md</a>.'
     await update.message.reply_html(text, disable_web_page_preview=True, reply_markup=keyboard)
 
 
+async def curs_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Кнопки «Подробнее», «Кратко» и «Обновить»: меняют то же сообщение."""
+    query = update.callback_query
+    action, mode, amount, currency, city = re.match(VIEW_PATTERN, query.data).groups()
+
+    try:
+        request = Request(float(amount) or None, None if currency == "*" else currency, mode == "a", city)
+        # Обычный кеш: «Обновить» не должна грузить сайт чаще, чем раз в RATES_TTL
+        text, keyboard = render(*await _load(), request, mode)
+    except Exception as e:
+        logger.warning(f"Curs view error: {type(e).__name__}: {e}")
+        await query.answer("⚠️ Не удалось получить курсы. Попробуй позже!", show_alert=True)
+        return
+
+    changed = True
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+    except BadRequest as e:  # курсы те же, что уже показаны
+        logger.debug(f"Curs view not edited: {e}")
+        changed = False
+    if action == "view":
+        await query.answer()
+    elif changed:
+        await query.answer("✅ Обновлено")
+    else:
+        await query.answer(f"Курсы свежие: бот проверяет сайт раз в {RATES_TTL // 60} минут")
+
+
 async def curs_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Кнопки /curs: открыть список пунктов новым сообщением или перелистнуть его."""
     query = update.callback_query
-    action, currency, side, rate, page = re.match(CALLBACK_PATTERN, query.data).groups()
+    action, currency, side, rate, page, city = re.match(CALLBACK_PATTERN, query.data).groups()
 
     try:
         rates, offices = await _load()
-        result = build_offices_page(rates, offices, currency, side, float(rate), int(page))
+        result = build_offices_page(rates, offices, currency, side, float(rate), int(page), city or CHISINAU)
     except Exception as e:
         logger.warning(f"Curs callback error: {type(e).__name__}: {e}")
         await query.answer("⚠️ Не удалось получить курсы. Попробуй позже!", show_alert=True)

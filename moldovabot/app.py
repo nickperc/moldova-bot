@@ -62,6 +62,7 @@ def main() -> None:
     app.add_handler(CommandHandler("mdl", currency.mdl_rate))
     app.add_handler(CommandHandler("curs", curs.curs, filters=filters.UpdateType.MESSAGE))
     app.add_handler(CallbackQueryHandler(curs.curs_callback, pattern=curs.CALLBACK_PATTERN))
+    app.add_handler(CallbackQueryHandler(curs.curs_view_callback, pattern=curs.VIEW_PATTERN))
     app.add_handler(CommandHandler("fuel", fuel.fuel_prices))
     app.add_handler(CommandHandler("crypto", crypto.crypto))
     app.add_handler(CommandHandler("altSeason", crypto.alt_season))
