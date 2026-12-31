@@ -51,7 +51,7 @@ class NewYearTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.clock = Clock(datetime(2026, 12, 31, 19, 58, 45, tzinfo=UTC))
+        self.clock = Clock(datetime(2026, 12, 31, 19, 58, 15, tzinfo=UTC))
         self.bot = FakeBot(self.clock)
         for p in (patch.object(config, "DB_PATH", os.path.join(tmp.name, "t.db")),
                   patch.object(n, "_utcnow", self.clock), patch.object(n.asyncio, "sleep", self.clock.sleep)):
@@ -74,18 +74,34 @@ class NewYearTest(unittest.IsolatedAsyncioTestCase):
         await self.run_check()
         midnight = datetime(2026, 12, 31, 20, 0, tzinfo=UTC)
         times = [((t - midnight).total_seconds(), kind) for t, kind, *_ in self.bot.log]
-        self.assertEqual(times[:12], [(-60, "send"), (-10, "send")] + [(-s, "edit") for s in range(9, 0, -1)] + [(0, "send")])
+        self.assertEqual(times[:17], [(-90, "send"), (-60, "send")]
+                         + [(-s, "edit") for s in (50, 40, 30, 20, *range(10, 0, -1))] + [(0, "send")])
+        last_minute = [s for s, _ in times if s >= -60]
+        self.assertLess(len(last_minute), 20)       # лимит Telegram для групп
         texts = [x[2] for x in self.bot.log]
         self.assertIn("ВНИМАНИЕ", texts[0])
-        self.assertEqual(texts[1:11], list(n.DIGITS.values()))
-        self.assertIn("АБУ-ДАБИ", texts[11])
-        self.assertIn("2027", texts[11])
-        self.assertEqual(texts[12], "🎆")
-        self.assertTrue(texts[13].endswith("abu_dhabi.mp4"))
-        self.assertEqual(len(texts), 15)
+        self.assertEqual(texts[1:16], list(n.DIGITS.values()))
+        self.assertIn("АБУ-ДАБИ", texts[16])
+        self.assertIn("2027", texts[16])
+        self.assertEqual(texts[17], "🎆")
+        self.assertTrue(texts[18].endswith("abu_dhabi.mp4"))
+        self.assertEqual(len(texts), 20)
 
         await self.run_check()      # перезапуск: второй раз не поздравляем
-        self.assertEqual(len(self.bot.log), 15)
+        self.assertEqual(len(self.bot.log), 20)
+
+    async def test_moldova_has_one_countdown_and_two_greetings(self):
+        storage.toggle_alert(CHAT, n.KIND)
+        self.clock.now = datetime(2026, 12, 31, 21, 58, 15, tzinfo=UTC)
+        await self.run_check("chisinau")
+        texts = [x[2] for x in self.bot.log]
+        self.assertEqual(texts.count(n.DIGITS[10]), 1)
+        self.assertIn("КИШИНЁВ!", texts[16])
+        self.assertIn("ЧИШМИКИОЙ!", texts[17])
+        self.assertTrue(texts[19].endswith("chisinau.mp4") and texts[20].endswith("cismichioi.mp4"))
+        times = [x[0] for x in self.bot.log]
+        busiest = max(sum(t <= x < t + timedelta(seconds=60) for x in times) for t in times)
+        self.assertLessEqual(busiest, 20)           # лимит Telegram для групп
 
     async def test_ordinary_evening_and_unsubscribed(self):
         await self.run_check()
@@ -114,6 +130,21 @@ class NewYearTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("С НОВЫМ" in x[2] for x in self.bot.log))
         self.assertEqual(self.bot.log[-1][2], "🎉")
 
+    async def test_flood_limit_delays_the_greeting(self):
+        storage.toggle_alert(CHAT, n.KIND)
+        send, failed = self.bot.send_message, []
+
+        async def limited(chat_id, text, **kw):
+            if "С НОВЫМ" in text and not failed:
+                failed.append(text)
+                raise RetryAfter(3)
+            return await send(chat_id, text, **kw)
+
+        self.bot.send_message = limited
+        await self.run_check()
+        self.assertTrue(failed)
+        self.assertTrue(any("С НОВЫМ" in x[2] for x in self.bot.log))
+
     async def test_removed_from_chat(self):
         storage.toggle_alert(CHAT, n.KIND)
         self.bot._call = AsyncMock(side_effect=Forbidden("kicked"))
@@ -139,13 +170,13 @@ class NewYearTest(unittest.IsolatedAsyncioTestCase):
     async def test_menu_and_buttons(self):
         text, keyboard = n._menu(CHAT)
         self.assertIn("Абу-Даби — 31.12.2026 в 22:00", text)
-        self.assertIn("Кишинёв — 01.01.2027 в 00:00", text)
+        self.assertIn("Кишинёв и Чишмикиой — 01.01.2027 в 00:00", text)
         query = SimpleNamespace(data="newyear:toggle", message=None, answer=AsyncMock(), edit_message_text=AsyncMock())
         await n.newyear_callback(SimpleNamespace(callback_query=query, effective_chat=SimpleNamespace(id=CHAT)), None)
         self.assertIn("Включено", query.edit_message_text.await_args.args[0])
 
     def test_files(self):
-        for key in n.CITIES:
+        for key in [video for c in n.CITIES.values() for _, _, video in c.greetings]:
             self.assertGreater((n.VIDEO_DIR / f"{key}.mp4").stat().st_size, 100_000)
 
 

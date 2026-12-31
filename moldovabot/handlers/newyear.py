@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest, ChatMigrated, Forbidden, TelegramError
+from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TelegramError
 from telegram.ext import Application, ContextTypes
 
 from .. import storage
@@ -19,12 +19,15 @@ logger = logging.getLogger(__name__)
 KIND = "newyear"                    # вид подписки в таблицах alert_subs и alert_sent
 VIDEO_DIR = Path(__file__).resolve().parent.parent / "assets" / "newyear"
 
-INTRO = timedelta(seconds=60)       # за сколько до полуночи «Внимание, внимание!»
+INTRO = timedelta(seconds=90)       # за сколько до полуночи «Внимание, внимание!»
 WAKE = INTRO + timedelta(seconds=15)    # запас на запуск задачи
 LATE = timedelta(minutes=10)        # после перезапуска бота ещё можно поздравить
-TEST_INTRO = timedelta(seconds=16)
+VIDEO_PAUSE = 12                    # секунд между роликами: дать досмотреть и не упереться в лимит
+TEST_INTRO = timedelta(seconds=66)
 
-DIGITS = {10: "🔟", 9: "9️⃣", 8: "8️⃣", 7: "7️⃣", 6: "6️⃣", 5: "5️⃣", 4: "4️⃣", 3: "3️⃣", 2: "2️⃣", 1: "1️⃣"}
+# Telegram пускает в группу около 20 сообщений в минуту, поэтому каждую секунду — только последние десять
+DIGITS = {60: "6️⃣0️⃣", 50: "5️⃣0️⃣", 40: "4️⃣0️⃣", 30: "3️⃣0️⃣", 20: "2️⃣0️⃣",
+          10: "🔟", 9: "9️⃣", 8: "8️⃣", 7: "7️⃣", 6: "6️⃣", 5: "5️⃣", 4: "4️⃣", 3: "3️⃣", 2: "2️⃣", 1: "1️⃣"}
 
 
 @dataclass(frozen=True)
@@ -33,16 +36,18 @@ class City:
     where: str
     flag: str
     tz: ZoneInfo
-    wish: str
+    greetings: tuple[tuple[str, str, str], ...]     # (кого поздравляем, пожелание, ролик)
 
 
 CITIES = {
     "abu_dhabi": City("Абу-Даби", "в Абу-Даби", "🇦🇪", ZoneInfo("Asia/Dubai"),
-                      "Пусть год будет тёплым, как пустыня, и ярким, как огни Корниша! 🌴✨"),
+                      (("Абу-Даби", "Пусть год будет тёплым, как пустыня, и ярким, как огни Корниша! 🌴✨", "abu_dhabi"),)),
     "istanbul": City("Стамбул", "в Стамбуле", "🇹🇷", ZoneInfo("Europe/Istanbul"),
-                     "Пусть удача течёт к вам, как Босфор, а чай всегда будет горячим! 🌉🫖"),
-    "chisinau": City("Кишинёв", "в Кишинёве", "🇲🇩", CHISINAU_TZ,
-                     "Пусть в доме будет тепло, на столе — вино, а рядом — друзья! 🍷🎄\nLa mulți ani!"),
+                     (("Стамбул", "Пусть удача течёт к вам, как Босфор, а чай всегда будет горячим! 🌉🫖", "istanbul"),)),
+    "chisinau": City("Кишинёв и Чишмикиой", "в Кишинёве и Чишмикиое", "🇲🇩", CHISINAU_TZ, (
+        ("Кишинёв", "Пусть в доме будет тепло, на столе — вино, а рядом — друзья! 🍷🎄\nLa mulți ani!", "chisinau"),
+        ("Чишмикиой", "Пусть год будет щедрым, как буджакская земля, а дом — полным гостей! 🌾🍇", "cismichioi"),
+    )),
 }
 
 _testing: set[int] = set()          # чаты, где проверка уже идёт
@@ -86,7 +91,7 @@ async def celebrate(
 ) -> None:
     """Всё представление в одном чате. Время сверяем с часами, поэтому отсчёт не отстаёт."""
     city = CITIES[key]
-    if _utcnow() < midnight - timedelta(seconds=11):
+    if _utcnow() < midnight - timedelta(seconds=max(DIGITS) + 1):
         await bot.send_message(
             chat_id,
             ("🧪 <i>Проверка</i>\n\n" if test else "")
@@ -96,7 +101,7 @@ async def celebrate(
             parse_mode="HTML", message_thread_id=thread_id,
         )
 
-    # Отсчёт — одно сообщение, которое меняется каждую секунду: одиночный эмодзи Telegram рисует крупно
+    # Отсчёт — одно сообщение, которое меняется на глазах: одиночные эмодзи Telegram рисует крупно
     countdown = None
     for number, digit in DIGITS.items():
         moment = midnight - timedelta(seconds=number)
@@ -114,25 +119,33 @@ async def celebrate(
             logger.warning(f"New Year: digit {number} skipped in {chat_id}: {type(e).__name__}: {e}")
 
     await _sleep_until(midnight)
-    await bot.send_message(
-        chat_id,
-        f"🎆🎇🎆🎇🎆🎇🎆🎇\n\n"
-        f"🎉 <b>С НОВЫМ ГОДОМ, {city.name.upper()}!</b> {city.flag}\n"
-        f"🥳 <b>Встречаем {year}!</b> 🥳\n\n"
-        f"{city.wish}\n\n"
-        f"🎊🎉🎊🎉🎊🎉🎊🎉",
-        parse_mode="HTML", message_thread_id=thread_id,
-    )
+    for name, wish, _ in city.greetings:
+        greeting = (
+            f"🎆🎇🎆🎇🎆🎇🎆🎇\n\n"
+            f"🎉 <b>С НОВЫМ ГОДОМ, {name.upper()}!</b> {city.flag}\n"
+            f"🥳 <b>Встречаем {year}!</b> 🥳\n\n"
+            f"{wish}\n\n"
+            f"🎊🎉🎊🎉🎊🎉🎊🎉"
+        )
+        try:
+            await bot.send_message(chat_id, greeting, parse_mode="HTML", message_thread_id=thread_id)
+        except RetryAfter as e:     # упёрлись в лимит: лучше поздравить чуть позже, чем никак
+            wait = e.retry_after
+            await asyncio.sleep((wait.total_seconds() if isinstance(wait, timedelta) else wait) + 1)
+            await bot.send_message(chat_id, greeting, parse_mode="HTML", message_thread_id=thread_id)
     # Поздравление уже в чате: сбой украшений его не испортит
     try:
         if countdown:
             await bot.edit_message_text("🎆", chat_id=chat_id, message_id=countdown.message_id)
     except TelegramError as e:
         logger.warning(f"New Year: fireworks emoji failed in {chat_id}: {e}")
-    try:
-        await _send_video(bot, chat_id, thread_id, key)
-    except (TelegramError, OSError, sqlite3.Error) as e:
-        logger.warning(f"New Year: video failed in {chat_id}: {type(e).__name__}: {e}")
+    for number, (_, _, video) in enumerate(city.greetings):
+        if number:
+            await asyncio.sleep(VIDEO_PAUSE)
+        try:
+            await _send_video(bot, chat_id, thread_id, video)
+        except (TelegramError, OSError, sqlite3.Error) as e:
+            logger.warning(f"New Year: video {video} failed in {chat_id}: {type(e).__name__}: {e}")
     try:
         await bot.send_message(chat_id, "🎉", message_thread_id=thread_id)
     except TelegramError as e:
@@ -175,7 +188,7 @@ async def check_new_year(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def schedule(app: Application) -> None:
     for key, city in CITIES.items():
-        wake = (datetime(2000, 1, 1) - WAKE).time()     # 23:58:45
+        wake = (datetime(2000, 1, 1) - WAKE).time()     # 23:58:15
         options = {"data": key, "job_kwargs": {"misfire_grace_time": 60}}
         app.job_queue.run_daily(
             check_new_year, time=time(wake.hour, wake.minute, wake.second, tzinfo=city.tz), name=f"newyear_{key}", **options
@@ -199,7 +212,7 @@ def _menu(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
         + "\n<i>Время кишинёвское</i>\n\n"
         + ("✅ <b>Включено:</b> поздравления придут в этот чат." if enabled
            else "⬜ <b>Выключено:</b> нажми «Включить», чтобы поздравления пришли в этот чат.")
-        + "\n\n🧪 Кнопки проверки сразу показывают всё представление в этом чате, это займёт около 20 секунд."
+        + "\n\n🧪 Кнопки проверки сразу показывают всё представление в этом чате, это займёт около полутора минут."
     )
     rows = [[InlineKeyboardButton("🔕 Выключить" if enabled else "🔔 Включить", callback_data="newyear:toggle")]]
     rows += [[InlineKeyboardButton(f"🧪 Проверить: {c.name}", callback_data=f"newyear:test:{k}")] for k, c in CITIES.items()]
