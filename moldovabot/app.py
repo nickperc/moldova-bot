@@ -25,6 +25,7 @@ from .handlers import (
     holiday,
     magarych,
     news,
+    newyear,
     social,
     weather,
 )
@@ -81,6 +82,11 @@ def main() -> None:
         alerts.alerts_callback, pattern=rf"^alerts:(now|toggle:({'|'.join(alerts.KINDS)}))$"
     ))
     alerts.schedule(app)
+    app.add_handler(CommandHandler("newyear", newyear.newyear, filters=filters.UpdateType.MESSAGE))
+    app.add_handler(CallbackQueryHandler(
+        newyear.newyear_callback, pattern=rf"^newyear:(toggle|test:({'|'.join(newyear.CITIES)}))$"
+    ))
+    newyear.schedule(app)
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, magarych.migrate))
 
     # ── Утренний дайджест (ежедневно в 08:00 по Кишинёву) ────────────────────

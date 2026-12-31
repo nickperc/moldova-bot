@@ -38,6 +38,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/magarych help — Все возможности\n\n"
         "⚙️ <b>Группа</b>\n"
         "/alerts — Уведомления: погода, землетрясения, курс, топливо 🔔\n"
+        "/newyear — Новогодний отсчёт и поздравления 🎆\n"
         "/time — Текущее время в Кишинёве\n"
         "/id — Показать ID чата\n"
         "/help — Эта справка\n\n"
